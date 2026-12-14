@@ -7,6 +7,7 @@ export function isAutomatedFailureCard(messageType, content) {
 
 export function buildReplyDecisionInstructions({
   topicMessage = false,
+  groupThreadFollowup = false,
   forceReply = false,
   automatedFailureCard = false,
 } = {}) {
@@ -23,6 +24,12 @@ export function buildReplyDecisionInstructions({
         "当前消息是外部应用发送的构建/运行失败卡片。此类异常通知属于需要 Bot 介入的请求，即使没有人明确 @Bot 或提出问题，也必须读取相关任务、日志或上下文并给出诊断结果；不得因为它是卡片、来自外部应用或没有自然语言提问而返回 [NO_REPLY]。",
       );
     }
+  }
+  if (groupThreadFollowup && !topicMessage) {
+    instructions.push(
+      "这些消息来自 Bot 已回复过的普通群讨论。成员向 Bot 追问或请你继续处理时，沿用当前 Codex 会话并回复。成员之间的交谈、致谢和确认通常无需回复。",
+      `如果不需要回复，最终答案必须且只能是 ${NO_REPLY_TOKEN}。`,
+    );
   }
   if (forceReply) {
     instructions.push(

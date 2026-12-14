@@ -41,7 +41,7 @@ The gateway delegates Feishu operations to `lark-cli`. Its send and recall tools
 
 | Capability | What it does |
 | --- | --- |
-| 🧭 Deterministic routing | Maps an ordinary chat or each `chat_id + thread_id` topic to a persistent Codex task. |
+| 🧭 Deterministic routing | Maps each ordinary group message thread and each topic to a persistent Codex task by default. |
 | ⚡ Session-level concurrency | Preserves order inside one Codex task while different tasks run in parallel. |
 | 🖼️ Attachment handoff | Uses `lark-cli` to download Feishu resources, then gives their local paths to the Agent. |
 | 🧠 Context control | Sends only the current message to reused tasks unless the user explicitly asks for earlier chat history. |
@@ -72,12 +72,14 @@ flowchart LR
 
 | Route | Inbound identity | Requires `@Bot` | Codex task | Reply behavior |
 | --- | --- | --- | --- | --- |
-| Ordinary chat in `allowedChatIds` | Bot event | Yes, for group messages | Created automatically and reused | Sent immediately |
-| Fixed route in `chatRoutes` | Bot event | Yes, for group messages | Existing task from configuration | Sent immediately |
+| Ordinary group in `allowedChatIds` | Bot event | Yes to start a discussion | One task per message thread | Replied in the message thread |
+| Fixed route in `chatRoutes` | Bot event | Yes to start a group discussion | Existing task from configuration | Group replies stay in the message thread |
 | Topic chat, or opted-in regular chat, in `topicChatRoutes` | Authorized-user polling of user and external-app messages | No | One task per topic/root message by default; `sessionScope: "chat"` shares one task for the whole chat | Approval by default; configurable per route |
 | Document comment | Feishu event | Event-dependent | Top-level `threadId` | Sent immediately |
 
 An unknown ordinary group is accepted only when its Bot event explicitly mentions the current Bot. The gateway then adds that `chat_id` to the active private configuration. Unknown groups are never added to user-identity polling.
+
+After the Bot replies, the gateway remembers that group message thread for follow-ups. If Feishu only delivers group messages that mention the Bot, follow-ups also need a mention. Groups explicitly configured to share a Codex task still share it and receive replies in the corresponding message thread.
 
 ## Requirements
 
@@ -126,7 +128,7 @@ You may also set `LARK_CODEX_GATEWAY_CONFIG` to an explicit path. On macOS, rest
 chmod 600 "$HOME/Library/Application Support/lark-codex-gateway/config.json"
 ```
 
-The bundled MCP configuration uses the stable cross-platform reference `user://lark-codex-gateway/config.json`, which resolves to the platform-specific private path above. The Plugin process keeps only that selected path stable; it does not cache the file contents. Each gateway tool call reloads the path. When the content fingerprint changes, the Plugin gracefully restarts the gateway with the new configuration. Restart the Codex Plugin only when changing `LARK_CODEX_GATEWAY_CONFIG` or switching to a different configuration path.
+The bundled MCP configuration uses `user://lark-codex-gateway/config.json`, which resolves to the platform-specific private path above. Gateway tools read this path when starting a missing service. To apply changes to a running gateway, run `restart`. Reload the Codex Plugin when changing `LARK_CODEX_GATEWAY_CONFIG` or switching to a different configuration path.
 
 ### 4. Start through Codex
 
@@ -151,15 +153,26 @@ Start with [`config.example.json`](config.example.json). The most important fiel
 | --- | --- |
 | `codexWorkdir` | Project directory used by Codex. Must exist on the current machine. |
 | `codexModel` | Model passed to Codex App Server. |
+| `codexCliCommand` | Defaults to `auto`. Before each Windows Codex child process starts, prefer a running desktop executable, then probe installed versions with `--version` and select the highest runnable version. If no versioned candidate works, check the legacy fixed executable, then the npm entry point. Previously configured desktop paths are rediscovered too; other custom commands are preserved. Rediscover and retry once only on spawn `ENOENT`, never replay an already started request. Startup logs include the selected path and version. |
 | `codexReasoningEffort` | Reasoning effort used for new and resumed turns. |
 | `allowedChatIds` | Ordinary chats that may enter through explicit Bot events. |
 | `commandSenderIds` | Users whose explicit `@Bot` requests must receive a Codex response. |
+| `progressCardsForAllGroups` | Defaults to `true` for all authorized groups. Grants no chat access. |
+| `progressCardChatIds` | Additional chat IDs. Defaults to an empty list. Direct chats require an explicit ID. |
 | `chatRoutes` | Fixed ordinary-chat bindings to existing Codex task UUIDs. |
-| `topicChatRoutes` | Threaded polling configuration, including optional regular-chat opt-in, project Skill, initialization prompt, reply approval policy, `sessionScope` (`thread` by default or `chat` to share one Codex task across the whole chat), and a per-route `codexReasoningEffort` override. |
+| `topicChatRoutes` | Threaded polling configuration, including optional regular-chat opt-in, project Skill, initialization prompt, reply approval policy, and `sessionScope` (`thread` by default or `chat` to share one Codex task across the whole chat). Each route can override `codexModel` and `codexReasoningEffort` independently for new and resumed turns. |
 | `pollUserMessages` | Enables user-identity polling for `topicChatRoutes` only. It accepts user and external-app messages while excluding this gateway Bot's own messages. |
 | `pollIntervalMs` | Delay between topic-chat polls; defaults to `5000`. |
 | `groupContextMessages` | Maximum earlier messages attached when the current message explicitly requests history. |
 | `enableDocComments` | Enables document-comment handling; disabled by default. |
+
+### Task progress cards
+
+To limit cards to specific chats, set `progressCardsForAllGroups` to `false`, list those chats in `progressCardChatIds` and restart the gateway. The existing reactions still acknowledge receipt and processing. After three seconds the bot posts a shared card in the same discussion. It combines changes every three seconds and updates the final state immediately. The card shows public updates, plan steps, the model, reasoning effort and available usage metrics. Context usage measures how much of the model window was used. The normal text reply is independent of card delivery.
+
+Cards are limited to direct bot messages and explicit group mentions. Mixed-sender batches, approval routes, passive follow-ups, polling, document comments and disabled replies are excluded. Allow the same bot to send and update shared cards. For **Stop task**, enable the `card.action.trigger` long-connection callback in Feishu Developer Console under Events and Callbacks. The gateway uses its existing subscription. Only the requester can stop the running turn from the matching card in that chat. Completed operations remain in effect.
+
+The gateway saves the card message ID, chat ID, chat type and start time in `state.json` under `progressCards`. On restart it marks outstanding cards as interrupted and retries any failed final updates without running the task again.
 
 ### Topic route example
 
@@ -192,7 +205,7 @@ The MCP server exposes gateway-management tools for status, event search, proact
 
 A Feishu chat message is processed only once even if it arrives through both the Bot event stream and user polling; each `eventId` remains available for tracing. When a Codex task temporarily has an active writer, the gateway retries inside the same session queue and does not send a failure notice before the bounded retry budget is exhausted. IM replies and proactive messages that receive an explicit HTTP 429 response reuse the original idempotency key for bounded backoff retries without running Codex again. A dashboard manual retry clears the saved record for that `messageId` once, creates a fresh outbound idempotency scope, and re-enters the normal inbound pipeline.
 
-While a Codex turn is running, later queued chat messages are coalesced into the next turn when they belong to the same regular chat, or to the same `chatId + larkThreadId` in a topic chat. The batch preserves message order and per-message observability/reactions, and sends one combined reply against the newest message. Batches are capped at 20 messages and the configured input-character budget; overflow remains queued for a following turn. Document comments and messages from different chats or topics are never coalesced.
+While a Codex turn is running, later messages from the same ordinary group message thread can be coalesced into the next turn. Topic chats follow their configured session scope, and direct chats batch per chat. The batch preserves message order and per-message observability/reactions, and sends one combined reply against the newest message. Batches are capped at 20 messages and the configured input-character budget; overflow remains queued for a following turn. Document comments are processed individually.
 
 For each accepted chat message, the Bot first adds an `OK` reaction to show that the gateway received and queued it. The reaction switches to `Typing` when the message obtains its Codex session execution slot. The status reaction is removed when Codex completes, or switches to `ERROR` when processing fails. Duplicate and filtered messages, as well as document comments, do not use these status reactions.
 
@@ -204,6 +217,8 @@ node scripts/service.mjs status
 node scripts/service.mjs restart
 node scripts/service.mjs stop
 ```
+
+Codex MCP clients reuse the running gateway. Apply configuration changes with `restart`. Lifecycle commands are serialized per dashboard port. Restart stops incoming traffic, drains accepted work and outgoing replies, and starts the replacement after the old process exits and releases the port.
 
 For foreground diagnostics:
 

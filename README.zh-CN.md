@@ -41,7 +41,7 @@
 
 | 能力 | 作用 |
 | --- | --- |
-| 🧭 确定性路由 | 普通群绑定一个任务；话题群默认按 `chat_id + thread_id` 绑定持久 Codex 任务，普通群可用 `sessionScope: "chat"` 共享一个任务。 |
+| 🧭 确定性路由 | 普通群的每条消息线程和话题群的每个话题默认各有一个持久 Codex 任务。 |
 | ⚡ 按任务并发 | 同一个 Codex 任务内保持顺序，不同任务可以并行处理。 |
 | 🖼️ 附件输入 | 调用 `lark-cli` 下载飞书资源，并将本地路径作为 Agent 输入。 |
 | 🧠 上下文控制 | 复用任务时仅提交当前消息；仅在用户明确要求时附加历史消息。 |
@@ -72,12 +72,14 @@ flowchart LR
 
 | 路由 | 入站身份 | 群消息是否需要 `@Bot` | Codex 任务 | 回复方式 |
 | --- | --- | --- | --- | --- |
-| `allowedChatIds` 普通群 | Bot 事件 | 需要 | 自动创建并复用 | 直接发送 |
-| `chatRoutes` 固定路由 | Bot 事件 | 需要 | 配置中已有的任务 | 直接发送 |
+| `allowedChatIds` 普通群 | Bot 事件 | 开始讨论时需要 | 每个消息线程一个任务 | 在对应消息线程内回复 |
+| `chatRoutes` 固定路由 | Bot 事件 | 开始讨论时需要 | 配置中已有的任务 | 在对应消息线程内回复 |
 | `topicChatRoutes` 话题群或显式允许的普通群 | 已授权用户身份轮询用户及其他应用消息 | 不需要 | 默认每个话题/根消息/消息线程一个任务；`sessionScope: "chat"` 时整个群共享一个任务 | 默认网页授权，可按群关闭 |
 | 文档评论 | 飞书事件 | 取决于事件 | 顶层 `threadId` | 直接发送 |
 
 陌生普通群只有在 Bot 事件明确 `@Bot` 时才会进入网关。网关会把该 `chat_id` 写入当前私有配置，但不会把陌生群加入用户身份轮询。
+
+Bot 回复后，网关会记住该消息线程。成员可以在原线程继续追问。如果飞书只向 Bot 投递带 @ 的群消息，追问时仍需 @Bot。明确配置为共享 Codex 任务的普通群继续使用原任务，回复发到对应的消息线程。
 
 ## 环境要求
 
@@ -126,7 +128,7 @@ lark-cli auth login --domain all
 chmod 600 "$HOME/Library/Application Support/lark-codex-gateway/config.json"
 ```
 
-插件随附的 MCP 配置使用稳定的跨平台引用 `user://lark-codex-gateway/config.json`，运行时映射到上表对应平台的私有路径。插件进程只固定这个选中的路径，不缓存文件内容。每次调用网关工具时都会重新读取该路径；内容指纹变化后，插件会优雅重启网关并加载新配置。只有修改 `LARK_CODEX_GATEWAY_CONFIG` 或切换配置文件路径时，才需要重启 Codex 插件。
+插件随附的 MCP 配置使用 `user://lark-codex-gateway/config.json`，运行时映射到上表对应平台的私有路径。每次调用网关工具时，插件都会读取该路径，用于在网关未运行时启动服务。修改配置后，用 `restart` 重新加载。修改 `LARK_CODEX_GATEWAY_CONFIG` 或切换配置文件路径时，重新加载 Codex 插件。
 
 ### 4. 通过 Codex 启动
 
@@ -151,15 +153,26 @@ codex plugin add lark-codex-gateway@lark-codex-gateway
 | --- | --- |
 | `codexWorkdir` | Codex 使用的项目目录，必须存在于当前机器。 |
 | `codexModel` | 传给 Codex App Server 的模型。 |
+| `codexCliCommand` | 默认 `auto`。Windows 每次启动 Codex 子进程前，优先选择正在运行的桌面版可执行文件，再检查安装目录中的版本并执行 `--version`，选择版本号最高的可运行文件；无版本目录候选时检查旧固定入口，仍不可用时尝试 npm 入口。旧配置中的桌面版路径也会重新定位；其他自定义命令保持原样。仅进程启动报 `ENOENT` 时重新定位并重试一次，不重放已经开始的请求。启动日志记录实际路径和版本。 |
 | `codexReasoningEffort` | 新建和恢复任务时使用的推理等级。 |
 | `allowedChatIds` | 可以通过明确 Bot 事件进入网关的普通群。 |
 | `commandSenderIds` | 这些用户明确 `@Bot` 时，Codex 必须处理并回复。 |
+| `progressCardsForAllGroups` | 默认 `true`，为所有已获准的群开启进度卡片，不改变访问权限。 |
+| `progressCardChatIds` | 额外开启卡片的会话 ID，默认留空。私聊仍须列出 ID。 |
 | `chatRoutes` | 把普通群固定绑定到当前机器已有的 Codex 任务 UUID。 |
-| `topicChatRoutes` | 配置线程化轮询、普通群显式开关、项目 Skill、初始化提示词、回复授权策略、`sessionScope`（默认 `thread`，可设为 `chat` 共享整个群的任务），以及路由级 `codexReasoningEffort` 覆盖。 |
+| `topicChatRoutes` | 配置线程化轮询、普通群显式开关、项目 Skill、初始化提示词、回复授权策略和 `sessionScope`（默认 `thread`，可设为 `chat` 共享整个群的任务）。每个群可分别指定 `codexModel` 和 `codexReasoningEffort`，用于新任务和已有任务的下一轮请求。 |
 | `pollUserMessages` | 只为 `topicChatRoutes` 启用用户身份轮询；接收用户和其他应用消息，并排除网关 Bot 自己的消息。 |
 | `pollIntervalMs` | 话题群轮询间隔，默认 `5000` 毫秒。 |
 | `groupContextMessages` | 当前消息明确要求读取历史时，最多附带多少条更早的消息。 |
 | `enableDocComments` | 是否处理文档评论，默认关闭。 |
+
+### 任务进度卡片
+
+如需仅为指定会话开启卡片，将 `progressCardsForAllGroups` 设为 `false`，在 `progressCardChatIds` 中列出会话 ID，然后重启网关。网关保留收到和处理中的表情。开始处理 3 秒后仍未结束的任务会在原讨论中生成一张共享卡片。网关每 3 秒至多合并更新一次，任务结束时立即更新。公开进度、当前步骤、模型、档位和用量按实际收到的数据展示。上下文占用表示本次用量相对模型窗口的比例。网关仍单独发送正式回复，卡片发送失败不影响正式回复。
+
+仅处理 Bot 直接收到的用户私聊和群内明确 @Bot 的请求。多人合批、需审批的回复、被动监听、轮询、文档评论以及已禁用回复的会话不发卡。更新卡片要求同一 Bot 有共享卡片发送和更新权限。要使用「停止任务」，在飞书开发者后台的「事件与回调 → 回调配置」启用长连接回调 `card.action.trigger`。网关使用现有长连接接收回调。仅原发起人能从对应群的当前卡片停止本轮任务，停止不会撤销已完成的操作。
+
+网关在 `state.json` 的 `progressCards` 中记录待结束卡片的消息 ID、会话 ID、会话类型和开始时间。重启时，网关将未结束的卡片标为中断，补发此前更新失败的结束状态，不重新执行任务。
 
 ### 话题群配置示例
 
@@ -192,7 +205,7 @@ MCP 服务提供网关状态、事件搜索、Bot 主动发消息和撤回 Bot �
 
 同一飞书聊天消息即使同时从 Bot 事件和用户轮询到达，也只会处理一次；`eventId` 仍分别保留用于链路追踪。Codex 任务暂时存在活动写入者时，网关会在同一 session 队列内有界重试，耗尽前不会发送失败说明。IM 回复或主动消息遇到明确的 HTTP 429 限流时，网关会复用原幂等键执行有界退避重试，不会重新运行 Codex。网页手动重试会受控地清除该 `messageId` 的已处理记录、创建新的出站幂等域，然后重新进入正常管线。
 
-当一个 Codex turn 正在处理时，同一普通群后续排队的消息会合并到下一个 turn；话题群则只合并相同 `chatId + larkThreadId` 的排队消息。批次保留每条消息的顺序、去重、状态表情和观测记录，但只运行一次 Codex，并把综合回复挂在最新一条消息下。单批最多 20 条且受配置的输入字符预算限制，超出的消息继续留在队列中。文档评论、不同群或不同话题的消息不会合并。
+当一个 Codex turn 正在处理时，同一普通群消息线程里后续排队的消息可以合并到下一个 turn。话题群按配置的会话范围合并，单聊按会话合并。批次保留每条消息的顺序、去重、状态表情和观测记录，并对最新一条消息发送一次综合回复。单批最多 20 条且受配置的输入字符预算限制，超出的消息继续排队。文档评论逐条处理。
 
 被网关接受的聊天消息会先由 Bot 添加 `OK` 表情，表示已经收到并进入队列；取得 Codex session 执行权后切换为 `Typing`。Codex 处理完成时状态表情会被移除，处理失败时则切换为 `ERROR`。重复、被过滤的消息和文档评论不使用这套状态表情。
 
@@ -204,6 +217,8 @@ node scripts/service.mjs status
 node scripts/service.mjs restart
 node scripts/service.mjs stop
 ```
+
+多个 Codex 进程共享同一个网关。MCP 工具复用已启动的网关。修改网关配置后，用 `restart` 应用。启停命令按管理端口串行执行。重启会先停止接收消息，等待已接收的任务和回复处理完，再等旧进程退出、端口释放，随后启动新进程。
 
 前台诊断：
 

@@ -79,6 +79,22 @@ function positiveInteger(value, name, fallback) {
   return value;
 }
 
+export function normalizeRouteModel(value, field) {
+  if (value === undefined) return undefined;
+  const model = typeof value === "string" ? value.trim() : "";
+  if (!CODEX_MODEL_PATTERN.test(model)) {
+    throw new Error(`${field} 不是有效的 Codex 模型 ID`);
+  }
+  return model;
+}
+
+export function codexSettingsForRoute(config, route) {
+  return {
+    model: route?.codexModel ?? config.codexModel,
+    effort: route?.codexReasoningEffort || config.codexReasoningEffort,
+  };
+}
+
 function normalizeConfig(raw, configPath) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error(`网关配置必须是 JSON 对象：${configPath}`);
@@ -161,11 +177,27 @@ function normalizeConfig(raw, configPath) {
     if (routeReasoningEffort) {
       route.codexReasoningEffort = routeReasoningEffort;
     }
+    if (route.codexModel !== undefined) {
+      route.codexModel = normalizeRouteModel(route.codexModel, `topicChatRoutes[${index}].codexModel`);
+    }
     return chatId;
   });
   if (new Set(topicRouteChatIds).size !== topicRouteChatIds.length) {
     throw new Error("topicChatRoutes 包含重复的 chatId");
   }
+  const chatModelOverrides = Array.isArray(raw.chatModelOverrides) ? raw.chatModelOverrides : [];
+  const overrideIds = chatModelOverrides.map((route, index) => {
+    const chatId = typeof route?.chatId === "string" ? route.chatId.trim() : "";
+    if (!CHAT_ID_PATTERN.test(chatId)) throw new Error(`chatModelOverrides[${index}].chatId 无效`);
+    if (route.codexModel !== undefined) route.codexModel = normalizeRouteModel(route.codexModel, `chatModelOverrides[${index}].codexModel`);
+    if (route.codexReasoningEffort !== undefined) {
+      const effort = typeof route.codexReasoningEffort === "string" ? route.codexReasoningEffort.trim().toLowerCase() : "";
+      if (!CODEX_REASONING_EFFORTS.has(effort)) throw new Error(`chatModelOverrides[${index}].codexReasoningEffort 无效`);
+      route.codexReasoningEffort = effort;
+    }
+    return chatId;
+  });
+  if (new Set(overrideIds).size !== overrideIds.length) throw new Error("chatModelOverrides 包含重复的 chatId");
   const topicRouteChatIdSet = new Set(topicRouteChatIds);
   const overlappingChatId = fixedRouteChatIds.find((chatId) => topicRouteChatIdSet.has(chatId));
   if (overlappingChatId) {
@@ -178,7 +210,37 @@ function normalizeConfig(raw, configPath) {
       throw new Error(`allowedChatIds 包含无效的飞书 chat_id：${chatId}`);
     }
   }
+  const anySenderChatIds = stringArray(raw.anySenderChatIds, "anySenderChatIds") ?? [];
+  for (const chatId of anySenderChatIds) {
+    if (!CHAT_ID_PATTERN.test(chatId)) throw new Error(`anySenderChatIds contains invalid chat_id: ${chatId}`);
+  }
+  if (raw.progressCardsForAllGroups !== undefined && typeof raw.progressCardsForAllGroups !== "boolean") {
+    throw new Error("progressCardsForAllGroups must be a boolean");
+  }
+  const progressCardChatIds = stringArray(raw.progressCardChatIds, "progressCardChatIds") ?? [];
+  for (const chatId of progressCardChatIds) {
+    if (!CHAT_ID_PATTERN.test(chatId)) throw new Error("progressCardChatIds 包含无效的飞书 chat_id");
+  }
   const acceptedMessageTypes = stringArray(raw.acceptedMessageTypes, "acceptedMessageTypes") ?? ["text", "post"];
+  const allowedSenderIds = stringArray(raw.allowedSenderIds, "allowedSenderIds") ?? [];
+  for (const senderId of allowedSenderIds) {
+    if (!OPEN_ID_PATTERN.test(senderId)) {
+      throw new Error(`allowedSenderIds 包含无效的飞书 open_id：${senderId}`);
+    }
+  }
+  const rawChatMentionSenders = raw.chatMentionSenderIds ?? {};
+  if (typeof rawChatMentionSenders !== "object" || Array.isArray(rawChatMentionSenders)) {
+    throw new Error("chatMentionSenderIds must map chat IDs to sender ID arrays");
+  }
+  const chatMentionSenderIds = {};
+  for (const [chatId, value] of Object.entries(rawChatMentionSenders)) {
+    if (!CHAT_ID_PATTERN.test(chatId)) throw new Error("chatMentionSenderIds contains an invalid chat ID");
+    const senderIds = stringArray(value, "chatMentionSenderIds");
+    if (!senderIds || senderIds.some((id) => !OPEN_ID_PATTERN.test(id))) {
+      throw new Error("chatMentionSenderIds contains an invalid sender ID array");
+    }
+    chatMentionSenderIds[chatId] = senderIds;
+  }
   const commandSenderIds = stringArray(raw.commandSenderIds, "commandSenderIds") ?? [];
   for (const senderId of commandSenderIds) {
     if (!OPEN_ID_PATTERN.test(senderId)) {
@@ -198,6 +260,8 @@ function normalizeConfig(raw, configPath) {
     threadId,
     codexWorkdir: path.resolve(expandHome(codexWorkdirValue)),
     codexModel,
+    codexFullAccess: raw.codexFullAccess === true,
+    codexCliCommand: typeof raw.codexCliCommand === "string" ? raw.codexCliCommand.trim() : "",
     codexReasoningEffort,
     stateDir: stateDirValue ? path.resolve(expandHome(stateDirValue)) : defaultStateDirectory(),
     dashboardHost: typeof raw.dashboardHost === "string" && raw.dashboardHost.trim()
@@ -206,8 +270,15 @@ function normalizeConfig(raw, configPath) {
     dashboardPort,
     chatRoutes,
     topicChatRoutes,
+    chatModelOverrides,
     allowedChatIds: [...new Set(allowedChatIds)],
+    progressCardsForAllGroups: raw.progressCardsForAllGroups !== false,
+    progressCardChatIds: [...new Set(progressCardChatIds)],
     commandSenderIds: [...new Set(commandSenderIds)],
+    allowedSenderIds: [...new Set(allowedSenderIds)],
+    anySenderChatIds: [...new Set(anySenderChatIds)],
+    chatMentionSenderIds,
+    requireBotMention: raw.requireBotMention === true,
     allowUnconfiguredChats: raw.allowUnconfiguredChats === true,
     acceptedMessageTypes: [...new Set(acceptedMessageTypes)],
     acceptGroupMessages: raw.acceptGroupMessages !== false,
@@ -325,6 +396,8 @@ export function gatewayEnvironment(config, fingerprint, configPath = "") {
   return {
     CODEX_THREAD_ID: config.threadId,
     CODEX_WORKDIR: config.codexWorkdir,
+    ...(config.codexCliCommand ? { CODEX_CLI_COMMAND: config.codexCliCommand } : {}),
+    GATEWAY_CODEX_FULL_ACCESS: config.codexFullAccess ? "1" : "0",
     CODEX_MODEL: config.codexModel,
     CODEX_REASONING_EFFORT: config.codexReasoningEffort,
     GATEWAY_STATE_DIR: config.stateDir,
@@ -343,7 +416,14 @@ export function gatewayEnvironment(config, fingerprint, configPath = "") {
     LARK_READY_TIMEOUT_MS: String(config.readyTimeoutMs),
     LARK_CHAT_ROUTES: JSON.stringify(config.chatRoutes),
     LARK_TOPIC_CHAT_ROUTES: JSON.stringify(config.topicChatRoutes),
+    LARK_CHAT_MODEL_OVERRIDES: JSON.stringify(config.chatModelOverrides),
     LARK_ALLOWED_CHAT_IDS: config.allowedChatIds.join(","),
+    LARK_PROGRESS_CARDS_FOR_ALL_GROUPS: config.progressCardsForAllGroups === false ? "0" : "1",
+    LARK_PROGRESS_CARD_CHAT_IDS: (config.progressCardChatIds ?? []).join(","),
+    LARK_ALLOWED_SENDER_IDS: config.allowedSenderIds.join(","),
+    LARK_ANY_SENDER_CHAT_IDS: config.anySenderChatIds.join(","),
+    LARK_CHAT_MENTION_SENDER_IDS: JSON.stringify(config.chatMentionSenderIds ?? {}),
+    LARK_REQUIRE_BOT_MENTION: config.requireBotMention ? "1" : "0",
     LARK_COMMAND_SENDER_IDS: config.commandSenderIds.join(","),
     LARK_ALLOW_UNCONFIGURED_CHATS: config.allowUnconfiguredChats ? "1" : "0",
     LARK_ACCEPTED_MESSAGE_TYPES: config.acceptedMessageTypes.join(","),

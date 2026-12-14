@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -10,6 +10,12 @@ import { createCodexAppServerThread, runCodexAppServerTurn } from "./codex_app_s
 import { runWithActiveWriterRetry } from "./active_writer_retry.mjs";
 import { terminateChildProcess } from "./child_shutdown.mjs";
 import { messageRequestsGroupHistory } from "./context_policy.mjs";
+import {
+  findGroupThread,
+  groupThreadReplyArgs,
+  loadGroupThreadAssignments,
+  renderRawMessageContent,
+} from "./group_message_thread.mjs";
 import { createInboundDeduplicator } from "./inbound_dedup.mjs";
 import { createKeyedBatchQueue } from "./keyed_batch_queue.mjs";
 import { createKeyedQueue } from "./keyed_queue.mjs";
@@ -20,6 +26,9 @@ import {
 } from "./message_status_reactions.mjs";
 import { isInvalidPersistedThreadReference } from "./session_recovery.mjs";
 import { createObservability } from "./observability.mjs";
+import {
+  CARD_ACTION, canShowProgress, createProgressCards, progressCardRequest,
+} from "./progress_cards.mjs";
 import {
   createManualRetryDeliveryScope,
   replyIdempotencyKey,
@@ -42,7 +51,9 @@ import {
   normalizePersistedTopicAssignment,
   topicSetupShouldRun,
 } from "./topic_setup.mjs";
-import { addAllowedChatId, defaultStateDirectory, replaceChatRouteThreadId } from "../config.mjs";
+import {
+  addAllowedChatId, codexSettingsForRoute, defaultStateDirectory, normalizeRouteModel, replaceChatRouteThreadId,
+} from "../config.mjs";
 
 const gatewayDirectory = path.dirname(fileURLToPath(import.meta.url));
 const pluginRoot = path.resolve(gatewayDirectory, "..", "..");
@@ -187,6 +198,7 @@ function readTopicChatRoutes(name) {
       replyApprovalRequired,
       allowRegularChat: item.allowRegularChat === true,
       sessionScope: item.sessionScope === "chat" ? "chat" : "thread",
+      codexModel: normalizeRouteModel(item.codexModel, `${name}[${index}].codexModel`),
       codexReasoningEffort,
     });
   }
@@ -243,10 +255,16 @@ const config = {
     process.env.GATEWAY_STATE_DIR || defaultStateDirectory(),
   ),
   allowedChatIds: readSet("LARK_ALLOWED_CHAT_IDS"),
+  progressCardsForAllGroups: readBoolean("LARK_PROGRESS_CARDS_FOR_ALL_GROUPS", true),
+  progressCardChatIds: readSet("LARK_PROGRESS_CARD_CHAT_IDS"),
   allowUnconfiguredChats: readBoolean("LARK_ALLOW_UNCONFIGURED_CHATS", false),
   chatRoutes: readChatRoutes("LARK_CHAT_ROUTES"),
   topicChatRoutes: readTopicChatRoutes("LARK_TOPIC_CHAT_ROUTES"),
+  chatModelOverrides: readTopicChatRoutes("LARK_CHAT_MODEL_OVERRIDES"),
   allowedSenderIds: readSet("LARK_ALLOWED_SENDER_IDS"),
+  anySenderChatIds: readSet("LARK_ANY_SENDER_CHAT_IDS"),
+  chatMentionSenderIds: new Map(Object.entries(JSON.parse(process.env.LARK_CHAT_MENTION_SENDER_IDS || "{}"))),
+  requireBotMention: readBoolean("LARK_REQUIRE_BOT_MENTION", false),
   commandSenderIds: readSet("LARK_COMMAND_SENDER_IDS"),
   acceptedMessageTypes: readSet("LARK_ACCEPTED_MESSAGE_TYPES", ["text", "post"]),
   acceptGroupMessages: readBoolean("LARK_ACCEPT_GROUP_MESSAGES", true),
@@ -273,6 +291,14 @@ const config = {
   dashboardHost: process.env.GATEWAY_DASHBOARD_HOST || "127.0.0.1",
   dashboardPort: readPositiveInteger("GATEWAY_DASHBOARD_PORT", 47931),
 };
+// Older gateway launchers omit this environment variable. Read the existing
+// per-chat sender setting from the same configuration file in that case.
+if (!process.env.LARK_ANY_SENDER_CHAT_IDS && config.configPath) {
+  const storedConfig = JSON.parse((await fs.readFile(config.configPath, "utf8")).replace(/^\uFEFF/, ""));
+  for (const chatId of storedConfig.anySenderChatIds || []) {
+    if (typeof chatId === "string" && CHAT_ID_PATTERN.test(chatId)) config.anySenderChatIds.add(chatId);
+  }
+}
 for (const chatId of config.chatRoutes.keys()) {
   if (config.topicChatRoutes.has(chatId)) {
     throw new Error(`同一个群不能同时配置在 LARK_CHAT_ROUTES 和 LARK_TOPIC_CHAT_ROUTES: ${chatId}`);
@@ -280,6 +306,7 @@ for (const chatId of config.chatRoutes.keys()) {
 }
 config.eventTypes = [
   MESSAGE_EVENT_TYPE,
+  ...(config.replyEnabled && (config.progressCardsForAllGroups || config.progressCardChatIds.size) ? [CARD_ACTION] : []),
   ...(config.enableDocComments ? [DOC_COMMENT_EVENT_TYPE] : []),
 ];
 const pollChatIds = new Set(config.topicChatRoutes.keys());
@@ -289,11 +316,7 @@ const larkCli = resolveCliInvocation(
   path.join("node_modules", "@larksuite", "cli", "scripts", "run.js"),
   "LARK_CLI_COMMAND",
 );
-const codexCli = resolveCliInvocation(
-  "codex",
-  path.join("node_modules", "@openai", "codex", "bin", "codex.js"),
-  "CODEX_CLI_COMMAND",
-);
+const codexCli = { command: process.env.CODEX_CLI_COMMAND || "auto", prefixArgs: [] };
 
 if (config.enableDocComments && !THREAD_ID_PATTERN.test(config.threadId)) {
   throw new Error(`CODEX_THREAD_ID 不是有效的 UUID: ${config.threadId}`);
@@ -306,8 +329,10 @@ let state = {
   messageIds: [],
   chatThreads: {},
   topicThreads: {},
+  groupThreads: {},
   pollCursors: {},
   pendingOutbound: {},
+  progressCards: {},
 };
 let inboundDeduplicator = createInboundDeduplicator({ maxSavedIds: MAX_SAVED_DEDUP_IDS });
 const routeQueue = createKeyedQueue();
@@ -326,11 +351,13 @@ let stateWriteSequence = 0;
 let larkConsumer = null;
 let larkConsumerProcessGroupId = null;
 let shuttingDown = false;
+const shutdownId = randomUUID();
 let shutdownConsumerPromise = null;
 let shutdownConsumerError = null;
 let observability = null;
 let pollingLoop = null;
 const verifiedPollingChatModes = new Map();
+const chatInfoRequests = new Map();
 const approvalsInFlight = new Set();
 const runtimeStatus = {
   startedAt: new Date().toISOString(),
@@ -358,13 +385,16 @@ function eventObservationFields(event) {
     : event.lark_thread_id
       ? state.topicThreads[event.chat_id]?.[event.lark_thread_id]
       : null;
+  const groupAssignment = groupThreadAssignment(event);
   const assignedThread = event.source === "doc_comment"
     ? { threadId: config.threadId, threadTitle: "默认 Codex 任务", routeType: "doc_comment_default" }
     : fixedRoute
       ? { ...fixedRoute, routeType: "fixed_chat_route" }
       : topicRoute
       ? { ...topicAssignment, routeType: topicRoute.sessionScope === "chat" ? "chat_assignment_shared" : "topic_thread_assignment" }
-      : { ...state.chatThreads[event.chat_id], routeType: "chat_assignment" };
+      : event.group_thread_key
+        ? { ...groupAssignment, routeType: "group_thread_assignment" }
+        : { ...state.chatThreads[event.chat_id], routeType: "chat_assignment" };
   return {
     kind: event.source === "doc_comment" ? "doc_comment" : "message",
     eventType: event.type,
@@ -410,7 +440,10 @@ function getRuntimeStatus() {
     startedAt: runtimeStatus.startedAt,
     uptimeMs: Date.now() - new Date(runtimeStatus.startedAt).getTime(),
     processId: process.pid,
+    shutdownId,
     subscriptionProcessId: larkConsumer?.pid || null,
+    progressCardsForAllGroups: config.progressCardsForAllGroups,
+    progressCardChatIds: [...config.progressCardChatIds],
     subscriptionProcessGroupId: larkConsumerProcessGroupId,
     gatewayVersion: pluginManifest.version,
     connectionState: runtimeStatus.connectionState,
@@ -445,6 +478,11 @@ function getRuntimeStatus() {
       threadTitle: route.threadTitle,
     })),
     topicChatRouteCount: config.topicChatRoutes.size,
+    chatModelOverrides: [...config.chatModelOverrides.values()].map(route => ({
+      chatId: route.chatId,
+      codexModel: codexSettingsForRoute(config, route).model,
+      codexReasoningEffort: codexSettingsForRoute(config, route).effort,
+    })),
     topicChatRoutes: [...config.topicChatRoutes.values()].map((route) => ({
       chatId: route.chatId,
       threadTitlePrefix: route.threadTitlePrefix,
@@ -454,7 +492,8 @@ function getRuntimeStatus() {
       skillName: route.skillName,
       allowRegularChat: route.allowRegularChat,
       sessionScope: route.sessionScope,
-      codexReasoningEffort: route.codexReasoningEffort || config.codexReasoningEffort,
+      codexModel: codexSettingsForRoute(config, route).model,
+      codexReasoningEffort: codexSettingsForRoute(config, route).effort,
       verified: verifiedPollingChatModes.has(route.chatId),
       verifiedChatMode: verifiedPollingChatModes.get(route.chatId) || "",
     })),
@@ -487,6 +526,7 @@ function getRuntimeStatus() {
     ),
     codexWorkdir: config.codexWorkdir,
     codexModel: config.codexModel,
+    codexFullAccess: process.env.GATEWAY_CODEX_FULL_ACCESS === "1",
     codexReasoningEffort: config.codexReasoningEffort,
     eventTypes: config.eventTypes,
     configFingerprint: config.configFingerprint,
@@ -500,6 +540,12 @@ function getRuntimeStatus() {
     lastPollError: runtimeStatus.lastPollError,
     pendingOutboundCount: Object.keys(state.pendingOutbound).length,
     commandSenderCount: config.commandSenderIds.size,
+    allowedSenderCount: config.allowedSenderIds.size,
+    anySenderChatIds: [...config.anySenderChatIds],
+    chatMentionSenderCounts: Object.fromEntries(
+      [...config.chatMentionSenderIds].map(([chatId, senderIds]) => [chatId, senderIds.length]),
+    ),
+    requireBotMention: config.requireBotMention,
     capabilities: {
       proactiveMessages: true,
       topicReplyApproval: true,
@@ -613,8 +659,10 @@ async function loadState() {
           : [],
         chatThreads,
         topicThreads,
+        groupThreads: loadGroupThreadAssignments(parsed.groupThreads, CHAT_ID_PATTERN, THREAD_ID_PATTERN),
         pollCursors,
         pendingOutbound,
+        progressCards: { ...parsed.progressCards },
       };
     }
   } catch (error) {
@@ -672,7 +720,14 @@ function acceptsMessageEvent(event) {
   if (!config.acceptedMessageTypes.has(event.message_type)) {
     return { accepted: false, reason: "message_type_not_allowed" };
   }
-  if (config.allowedSenderIds.size > 0 && !config.allowedSenderIds.has(event.sender_id)) {
+  const mentionsBot = eventMentionsCurrentBot(event);
+  const senderCanMentionInChat = event.chat_type === "group" &&
+    event.sender_type === "user" && event.ingress === "bot_event" && mentionsBot &&
+    config.chatMentionSenderIds.get(event.chat_id)?.includes(event.sender_id);
+  if (
+    !senderCanMentionInChat && !config.anySenderChatIds.has(event.chat_id) &&
+    config.allowedSenderIds.size > 0 && !config.allowedSenderIds.has(event.sender_id)
+  ) {
     return { accepted: false, reason: "sender_not_allowed" };
   }
   if (
@@ -683,11 +738,19 @@ function acceptsMessageEvent(event) {
   ) {
     return { accepted: false, reason: "chat_not_allowed" };
   }
-  const isTopicRoute = config.topicChatRoutes.has(event.chat_id);
+  const topicRoute = config.topicChatRoutes.get(event.chat_id);
+  const continuedGroupThread = event.chat_type === "group" && event.ingress !== "user_poll" &&
+    event.sender_type === "user" &&
+    (!topicRoute || (topicRoute.allowRegularChat && verifiedPollingChatModes.get(event.chat_id) !== "topic")) &&
+    findGroupThread(event, state.groupThreads[event.chat_id]).continued;
+  if (config.requireBotMention && !continuedGroupThread && !mentionsBot) {
+    return { accepted: false, reason: "bot_not_mentioned" };
+  }
+  const isTopicRoute = Boolean(topicRoute);
   if (event.ingress === "user_poll" && !isTopicRoute) {
     return { accepted: false, reason: "polling_requires_topic_route" };
   }
-  if (event.chat_type === "group" && !isTopicRoute && !eventMentionsCurrentBot(event)) {
+  if (event.chat_type === "group" && !isTopicRoute && !continuedGroupThread && !mentionsBot) {
     return { accepted: false, reason: "bot_not_mentioned" };
   }
   if (event.chat_type === "group" && !config.acceptGroupMessages) {
@@ -702,6 +765,7 @@ function acceptsMessageEvent(event) {
   if (event.content.length > config.maxInputChars) {
     return { accepted: false, reason: "content_too_long" };
   }
+  event.group_thread_followup = continuedGroupThread && !mentionsBot;
   return { accepted: true };
 }
 
@@ -794,6 +858,7 @@ function normalizeEvent(rawEvent) {
       payload?.id || rawEvent?.id || "";
     const senderId = openIdFrom(payload?.sender_id || rawEvent?.sender_id) ||
       openIdFrom(sender.sender_id) || openIdFrom(sender);
+    const mentions = payload?.mentions ?? rawEvent?.mentions ?? message.mentions ?? [];
     return {
       ...payload,
       type,
@@ -803,9 +868,13 @@ function normalizeEvent(rawEvent) {
       chat_type: payload?.chat_type || rawEvent?.chat_type || message.chat_type || "",
       message_type: payload?.message_type || rawEvent?.message_type || message.message_type || "",
       sender_id: senderId,
+      sender_type: payload?.sender_type || sender.sender_type || "",
       sender_name: payload?.sender_name || rawEvent?.sender_name || message?.sender?.name || sender?.name || "",
-      content: payload?.content ?? rawEvent?.content ?? message.content ?? "",
-      mentions: payload?.mentions ?? rawEvent?.mentions ?? message.mentions ?? [],
+      content: payload?.content ?? rawEvent?.content ?? renderRawMessageContent(message, mentions),
+      mentions,
+      native_thread_id: payload?.thread_id || message.thread_id || "",
+      root_message_id: payload?.root_id || message.root_id || "",
+      parent_message_id: payload?.parent_id || message.parent_id || "",
       source: "message",
       ingress: payload?.ingress || rawEvent?.ingress || "bot_event",
     };
@@ -1076,6 +1145,40 @@ async function runLarkJson(args, timeoutMs = 30000, options = {}) {
   }
 }
 
+const progressCards = createProgressCards({
+  async send({ event, messageId, card }) {
+    const { args, input } = progressCardRequest({ event, messageId, card });
+    const { value } = await runWithLarkRateLimitRetry(() => runCommand(
+      larkCli.command, [...larkCli.prefixArgs, ...args],
+      { cwd: config.codexWorkdir, timeoutMs: 10000, input, maxCapturedChars: 100000 },
+    ), { maxAttempts: 2 });
+    // Never copy callback values, card contents or CLI stderr into gateway logs.
+    if (value.code !== 0) {
+      const error = new Error("Card request failed");
+      error.code = value.timedOut ? "timeout" : "exit_" + value.code;
+      throw error;
+    }
+    const response = JSON.parse(value.stdout);
+    if (response?.ok === false || (response?.code !== undefined && response.code !== 0)) {
+      throw new Error("Card API error");
+    }
+    if (!messageId && event.group_thread_key && response.data?.message_id) {
+      await rememberGroupReply(event, response.data.thread_id).catch(() => {
+        log("error", "进度卡片已发送，保存飞书线程绑定失败", { eventId: event.event_id });
+      });
+    }
+    return response.data;
+  },
+  async persist(messageId, record) {
+    if (record) state.progressCards[messageId] = record;
+    else delete state.progressCards[messageId];
+    await saveState();
+  },
+  onError(stage, error) {
+    log("error", "进度卡片操作失败", { stage, code: error.code || error.name });
+  },
+});
+
 const messageStatusReactions = createMessageStatusReactionController({
   createReaction: (messageId, emojiType) => runLarkJson([
     "im",
@@ -1189,27 +1292,30 @@ async function clearMessageStatusReaction(event) {
   }
 }
 
-async function loadChatTitle(event) {
+async function loadChatInfo(event) {
+  let request = chatInfoRequests.get(event.chat_id);
+  if (!request) {
+    request = runLarkJson([
+      "im", "chats", "get", "--chat-id", event.chat_id, "--as", "user", "--json",
+    ]).then((result) => result?.data);
+    chatInfoRequests.set(event.chat_id, request);
+  }
   try {
-    const result = await runLarkJson([
-      "im",
-      "chats",
-      "get",
-      "--chat-id",
-      event.chat_id,
-      "--as",
-      "user",
-      "--json",
-    ]);
-    const name = result?.data?.name?.trim();
-    if (name) {
-      return `飞书 · ${name}`.slice(0, 80);
-    }
+    return await request;
   } catch (error) {
-    log("error", "读取飞书会话名称失败，使用会话 ID 创建 Codex 任务", {
+    chatInfoRequests.delete(event.chat_id);
+    log("error", "读取飞书会话信息失败", {
       chatId: event.chat_id,
       error: error.message,
     });
+    return null;
+  }
+}
+
+async function loadChatTitle(event) {
+  const name = (await loadChatInfo(event))?.name?.trim();
+  if (name) {
+    return `飞书 · ${name}`.slice(0, 80);
   }
   const kind = event.chat_type === "p2p" ? "单聊" : "群聊";
   return `飞书${kind} · ${event.chat_id.slice(-8)}`;
@@ -1401,8 +1507,7 @@ async function resolveThreadForEvent(event) {
           prefixArgs: codexCli.prefixArgs,
           threadTitle,
           cwd: config.codexWorkdir,
-          model: config.codexModel,
-          effort: topicRoute.codexReasoningEffort || config.codexReasoningEffort,
+          ...codexSettingsForRoute(config, topicRoute),
           timeoutMs: config.codexTimeoutMs,
         });
         const setupId = stableTopicSetupId(event.chat_id, "chat", created.threadId);
@@ -1462,7 +1567,10 @@ async function resolveThreadForEvent(event) {
       ? "topic_thread_assignment"
       : "message_thread_assignment";
     const currentMessage = await loadCurrentMessage(event);
-    const larkThreadId = currentMessage.thread_id || currentMessage.message_id;
+    const nativeThreadId = currentMessage.thread_id;
+    const larkThreadId = state.topicThreads[event.chat_id]?.[nativeThreadId]
+      ? nativeThreadId
+      : event.group_thread_key || nativeThreadId || currentMessage.message_id;
     if (typeof larkThreadId !== "string" || !LARK_THREAD_ID_PATTERN.test(larkThreadId)) {
       throw new Error(`无法确定飞书消息 ${event.message_id} 所属的话题`);
     }
@@ -1482,8 +1590,7 @@ async function resolveThreadForEvent(event) {
         prefixArgs: codexCli.prefixArgs,
         threadTitle,
         cwd: config.codexWorkdir,
-        model: config.codexModel,
-        effort: topicRoute.codexReasoningEffort || config.codexReasoningEffort,
+        ...codexSettingsForRoute(config, topicRoute),
         timeoutMs: config.codexTimeoutMs,
       });
       const setupId = stableTopicSetupId(event.chat_id, larkThreadId, created.threadId);
@@ -1552,28 +1659,48 @@ async function resolveThreadForEvent(event) {
     return;
   }
 
-  let assignment = state.chatThreads[event.chat_id];
-  if (!assignment) {
-    const threadTitle = await loadChatTitle(event);
+  let assignment = event.group_thread_key ? groupThreadAssignment(event) : state.chatThreads[event.chat_id];
+  const routeType = event.group_thread_key ? "group_thread_assignment" : "chat_assignment";
+  event.codex_route_type = routeType;
+  if (!assignment?.threadId) {
+    const chatTitle = await loadChatTitle(event);
+    const threadTitle = event.group_thread_key
+      ? buildTopicThreadTitle({ threadTitlePrefix: chatTitle }, { content: event.content }, event.group_thread_key)
+      : chatTitle;
     const created = await createCodexAppServerThread({
       command: codexCli.command,
       prefixArgs: codexCli.prefixArgs,
       threadTitle,
       cwd: config.codexWorkdir,
-      model: config.codexModel,
-      effort: config.codexReasoningEffort,
+      ...codexSettingsForRoute(config, config.chatModelOverrides.get(event.chat_id)),
       timeoutMs: config.codexTimeoutMs,
     });
+    const previousAssignment = assignment;
     assignment = {
+      ...previousAssignment,
       threadId: created.threadId,
       threadTitle,
       createdAt: new Date().toISOString(),
     };
-    state.chatThreads[event.chat_id] = assignment;
+    if (event.group_thread_key) {
+      const assignments = state.groupThreads[event.chat_id] ??= {};
+      assignments[event.group_thread_key] = assignment;
+    } else {
+      state.chatThreads[event.chat_id] = assignment;
+    }
     try {
       await saveState();
     } catch (error) {
-      delete state.chatThreads[event.chat_id];
+      if (event.group_thread_key) {
+        const assignments = state.groupThreads[event.chat_id];
+        if (previousAssignment) {
+          assignments[event.group_thread_key] = previousAssignment;
+        } else {
+          delete assignments[event.group_thread_key];
+        }
+      } else {
+        delete state.chatThreads[event.chat_id];
+      }
       throw error;
     }
     observe({
@@ -1592,7 +1719,22 @@ async function resolveThreadForEvent(event) {
   }
   event.codex_thread_id = assignment.threadId;
   event.codex_thread_title = assignment.threadTitle;
-  event.codex_route_type = "chat_assignment";
+}
+
+function groupThreadAssignment(event) {
+  return event.group_thread_key && state.groupThreads[event.chat_id]?.[event.group_thread_key];
+}
+
+function persistedSessionAssignment(event) {
+  switch (event.codex_route_type) {
+    case "chat_assignment":
+    case "chat_assignment_shared":
+      return state.chatThreads[event.chat_id];
+    case "group_thread_assignment":
+      return groupThreadAssignment(event);
+    default:
+      return state.topicThreads[event.chat_id]?.[event.lark_thread_id];
+  }
 }
 
 function compareMessagePosition(left, right) {
@@ -1781,7 +1923,7 @@ async function loadGroupContext(event) {
     if (event.codex_initial_topic_snapshot && event.lark_thread_id) {
       return await loadInitialTopicContext(event, currentMessage);
     }
-    const replyToId = currentMessage.reply_to;
+    const replyToId = currentMessage.reply_to || event.parent_message_id;
     const includeRecentMessages = messageRequestsGroupHistory(event.content);
     if (!includeRecentMessages) {
       if (typeof replyToId !== "string" || !replyToId.startsWith("om_")) {
@@ -1803,8 +1945,10 @@ async function loadGroupContext(event) {
       );
       return repliedMessage ? { repliedMessage, recentMessages: [] } : null;
     }
-    const historyCommand = event.codex_route_type === "topic_thread_assignment"
-      ? ["+threads-messages-list", "--thread", event.lark_thread_id]
+    const historyThreadId = event.native_thread_id || currentMessage.thread_id;
+    const historyCommand = historyThreadId &&
+        (event.group_thread_key || event.codex_route_type === "topic_thread_assignment")
+      ? ["+threads-messages-list", "--thread", historyThreadId]
       : ["+chat-messages-list", "--chat-id", event.chat_id];
     const historyResult = await runLarkJson([
       "im",
@@ -1852,7 +1996,7 @@ async function loadGroupContext(event) {
       }
     }
 
-    return { repliedMessage, recentMessages };
+    return { repliedMessage, recentMessages, threadHistory: historyCommand[0] === "+threads-messages-list" };
   } catch (error) {
     log("error", "读取飞书群聊上下文失败，继续处理当前消息", {
       eventId: event.event_id,
@@ -1994,6 +2138,7 @@ function buildMessagePrompt(event, context) {
     topicMessage: ["topic_thread_assignment", "message_thread_assignment", "chat_assignment_shared"].includes(
       event.codex_route_type,
     ),
+    groupThreadFollowup: event.group_thread_followup,
     forceReply: isAuthorizedBotCommand,
     automatedFailureCard,
   });
@@ -2051,7 +2196,7 @@ function buildMessagePrompt(event, context) {
   if (context?.recentMessages?.length > 0) {
     sections.push(
       "",
-      event.lark_thread_id
+      context.threadHistory
         ? "当前请求发送前的同一话题记录（从旧到新）："
         : "当前请求发送前的群聊记录（从旧到新）：",
       trimContext(context.recentMessages.map(formatContextMessage).join("\n\n")),
@@ -2102,7 +2247,7 @@ function appendBatchMessageSections(sections, event, context, index) {
   }
   if (context?.recentMessages?.length > 0) {
     sections.push(
-      event.lark_thread_id
+      context.threadHistory
         ? "这条消息请求使用的同一话题历史（从旧到新）："
         : "这条消息请求使用的群聊历史（从旧到新）：",
       trimContext(context.recentMessages.map(formatContextMessage).join("\n\n")),
@@ -2133,6 +2278,7 @@ function buildMessageBatchPrompt(events, contexts) {
       "message_thread_assignment",
       "chat_assignment_shared",
     ].includes(event.codex_route_type)),
+    groupThreadFollowup: events.every((event) => event.group_thread_followup),
     forceReply,
     automatedFailureCard,
   });
@@ -2348,7 +2494,7 @@ async function loadEventContext(event) {
 async function askCodex(event, context, options = {}) {
   const buildPrompt = options.buildPrompt || (() => options.prompt || buildCodexPrompt(event, context));
   const localImages = options.localImages || event.local_image_paths || [];
-  const routeReasoningEffort = config.topicChatRoutes.get(event.chat_id)?.codexReasoningEffort;
+  const route = config.chatModelOverrides.get(event.chat_id) || config.topicChatRoutes.get(event.chat_id);
   const runTurn = ({ skipResume = false } = {}) => runWithActiveWriterRetry(() => runCodexAppServerTurn({
     command: codexCli.command,
     prefixArgs: codexCli.prefixArgs,
@@ -2356,9 +2502,9 @@ async function askCodex(event, context, options = {}) {
     threadTitle: event.codex_thread_title,
     prompt: buildPrompt(),
     localImages,
+    onProgress: options.onProgress,
     cwd: config.codexWorkdir,
-    model: config.codexModel,
-    effort: routeReasoningEffort || config.codexReasoningEffort,
+    ...codexSettingsForRoute(config, route),
     timeoutMs: config.codexTimeoutMs,
     skipResume,
   }), {
@@ -2398,14 +2544,13 @@ async function askCodex(event, context, options = {}) {
       "chat_assignment_shared",
       "topic_thread_assignment",
       "message_thread_assignment",
+      "group_thread_assignment",
     ].includes(event.codex_route_type);
     if (!routeCanPersistReplacement || !isInvalidPersistedThreadReference(error)) {
       throw error;
     }
     const previousThreadId = event.codex_thread_id;
-    const assignment = event.codex_route_type === "chat_assignment_shared" || event.codex_route_type === "chat_assignment"
-      ? state.chatThreads[event.chat_id]
-      : state.topicThreads[event.chat_id]?.[event.lark_thread_id];
+    const assignment = persistedSessionAssignment(event);
     const fixedRoute = event.codex_route_type === "fixed_chat_route"
       ? config.chatRoutes.get(event.chat_id)
       : null;
@@ -2467,9 +2612,7 @@ async function askCodex(event, context, options = {}) {
   }
   const result = retryResult.value;
   if (event.codex_thread_created === true && result.threadId && result.threadId !== event.codex_thread_id) {
-    const assignment = event.codex_route_type === "chat_assignment_shared" || event.codex_route_type === "chat_assignment"
-      ? state.chatThreads[event.chat_id]
-      : state.topicThreads[event.chat_id]?.[event.lark_thread_id];
+    const assignment = persistedSessionAssignment(event);
     const fixedRoute = event.codex_route_type === "fixed_chat_route"
       ? config.chatRoutes.get(event.chat_id)
       : null;
@@ -2534,10 +2677,9 @@ async function replyToMessage(event, text) {
   const replyMessageIds = [];
   for (let index = 0; index < chunks.length; index += 1) {
     const idempotencyKey = replyIdempotencyKey(event, index);
-    const retryResult = await runWithLarkRateLimitRetry(() => runCommand(
-      larkCli.command,
-      [
-        ...larkCli.prefixArgs,
+    const replyArgs = event.group_thread_key
+      ? groupThreadReplyArgs(event.message_id, chunks[index], idempotencyKey)
+      : [
         "im",
         "+messages-reply",
         "--message-id",
@@ -2548,7 +2690,10 @@ async function replyToMessage(event, text) {
         "bot",
         "--idempotency-key",
         idempotencyKey,
-      ],
+      ];
+    const retryResult = await runWithLarkRateLimitRetry(() => runCommand(
+      larkCli.command,
+      [...larkCli.prefixArgs, ...replyArgs],
       { cwd: config.codexWorkdir, timeoutMs: 60000 },
     ), {
       onRetry: ({ attempt, nextAttempt, delayMs, elapsedMs }) => {
@@ -2579,17 +2724,44 @@ async function replyToMessage(event, text) {
         : "";
       throw new Error(`飞书回复失败，退出码 ${result.code}${retrySummary}${result.stderr ? `: ${result.stderr.trim()}` : ""}`);
     }
-    try {
-      const parsed = JSON.parse(result.stdout);
-      const messageId = parsed?.data?.message_id;
-      if (typeof messageId === "string") {
-        replyMessageIds.push(messageId);
+    const message = tryParseLarkReply(result.stdout);
+    if (typeof message?.message_id === "string") {
+      replyMessageIds.push(message.message_id);
+      if (event.group_thread_key) {
+        try {
+          await rememberGroupReply(event, message.thread_id);
+        } catch (error) {
+          observe({
+            ...eventObservationFields(event),
+            direction: "internal",
+            stage: "group_thread_save_failed",
+            status: "error",
+            summary: "飞书线程回复已发送，保存线程绑定失败",
+            destinationIds: [message.message_id],
+            reason: error.message,
+          });
+        }
       }
-    } catch {
-      // 回复命令成功即可；消息 ID 只用于日志，不影响业务结果。
     }
   }
   return replyMessageIds;
+}
+
+function tryParseLarkReply(stdout) {
+  try {
+    return JSON.parse(stdout)?.data;
+  } catch {
+    return null;
+  }
+}
+
+async function rememberGroupReply(event, nativeThreadId) {
+  const assignments = state.groupThreads[event.chat_id] ??= {};
+  const assignment = assignments[event.group_thread_key] ??= {};
+  const threadId = nativeThreadId || event.native_thread_id || assignment.nativeThreadId || "";
+  assignment.replied = true;
+  assignment.nativeThreadId = threadId;
+  await saveState();
 }
 
 function validationError(message) {
@@ -2971,6 +3143,8 @@ function approvalEventSnapshot(event) {
     source: event.source,
     ingress: event.ingress,
     lark_thread_id: event.lark_thread_id,
+    group_thread_key: event.group_thread_key,
+    native_thread_id: event.native_thread_id,
     codex_thread_id: event.codex_thread_id,
     codex_thread_title: event.codex_thread_title,
     codex_route_type: event.codex_route_type,
@@ -3196,6 +3370,16 @@ async function processEventBatch(events, options = {}) {
   let response;
   let contexts = [];
   let replyIds = [];
+  const showProgress = canShowProgress(events, {
+    chatIds: config.progressCardChatIds,
+    allGroups: config.progressCardsForAllGroups,
+    replyEnabled: config.replyEnabled,
+    needsApproval: topicReplyNeedsApproval,
+    mentionsBot: eventMentionsCurrentBot,
+  });
+  const progress = showProgress ? progressCards.begin(primaryEvent, codexSettingsForRoute(config,
+    config.chatModelOverrides.get(primaryEvent.chat_id) || config.topicChatRoutes.get(primaryEvent.chat_id),
+  )) : null;
   try {
     for (const event of events) {
       await rememberInboundEvent(event);
@@ -3282,11 +3466,13 @@ async function processEventBatch(events, options = {}) {
     setupEvent.codex_topic_setup_started = setupEvent.codex_topic_setup === true;
     const localImages = [...new Set(events.flatMap((event) => event.local_image_paths || []))];
     response = await askCodex(setupEvent, setupContext, {
+      onProgress: progress?.onProgress,
       buildPrompt: () => primaryEvent.source === "doc_comment"
         ? buildCodexPrompt(primaryEvent, contexts.at(-1))
         : buildMessageBatchPrompt(events, contexts),
       localImages,
     });
+    progress?.delivering();
     copyResolvedRoute(setupEvent, events);
     await updateTopicThreadSetup(setupEvent, "completed", setupContext);
     for (const event of events) {
@@ -3315,6 +3501,19 @@ async function processEventBatch(events, options = {}) {
         });
       });
     }
+    if (progress && error.code === "TURN_INTERRUPTED") {
+      await progress.finish("stopped");
+      for (const event of events) {
+        await clearMessageStatusReaction(event);
+        observe({
+          ...eventObservationFields(event), ...batchFields,
+          direction: "internal", stage: "interrupted", status: "info",
+          summary: "Codex 已停止本轮任务", durationMs: Date.now() - startedAt,
+        });
+      }
+      return;
+    }
+    await progress?.finish("failed");
     for (const event of events) {
       if (!inboundRecorded.has(event)) {
         recordInbound(event, "error", "", "读取飞书请求失败", "context_unavailable");
@@ -3369,6 +3568,7 @@ async function processEventBatch(events, options = {}) {
   }
 
   if (shouldSuppressReply(response)) {
+    await progress?.finish("completed");
     for (const event of events) {
       observe({
         ...eventObservationFields(event),
@@ -3419,6 +3619,7 @@ async function processEventBatch(events, options = {}) {
     }
     try {
       replyIds = await replyToLark(primaryEvent, response, contexts.at(-1));
+      await progress?.finish("completed");
       observe({
         ...eventObservationFields(primaryEvent),
         ...batchFields,
@@ -3433,6 +3634,7 @@ async function processEventBatch(events, options = {}) {
         deliveryRetryElapsedMs: primaryEvent.lark_delivery_retry_elapsed_ms,
       });
     } catch (error) {
+      await progress?.finish("delivery_failed");
       observe({
         ...eventObservationFields(primaryEvent),
         ...batchFields,
@@ -3563,12 +3765,19 @@ async function routeQueueKeyForEvent(event) {
   if (event.source === "doc_comment") {
     return `session:${config.threadId}`;
   }
-  const fixedRoute = config.chatRoutes.get(event.chat_id);
-  if (fixedRoute) {
-    return `chat:${event.chat_id}`;
+  const topicRoute = config.topicChatRoutes.get(event.chat_id);
+  if (event.chat_type === "group") {
+    const ordinaryGroup = topicRoute
+      ? topicRoute.allowRegularChat && await ensureTopicChatRoute(event, topicRoute) === "group"
+      : (await loadChatInfo(event))?.chat_mode !== "topic";
+    if (ordinaryGroup) {
+      const { key } = findGroupThread(event, state.groupThreads[event.chat_id]);
+      event.group_thread_key = key;
+      event.lark_thread_id = key;
+      return `group-thread:${event.chat_id}:${key}`;
+    }
   }
-  if (config.topicChatRoutes.has(event.chat_id)) {
-    const topicRoute = config.topicChatRoutes.get(event.chat_id);
+  if (topicRoute) {
     if (topicRoute.sessionScope === "chat") {
       event.codex_route_type = "chat_assignment_shared";
       return `topic-chat:${event.chat_id}`;
@@ -3625,14 +3834,24 @@ function processEventsInSession(entries, routeKey, resolutionError) {
 
 async function processQueuedMessageBatch(queuedEntries, routeKey) {
   const entries = [...queuedEntries].sort((left, right) => left.sequence - right.sequence);
-  let resolutionError = null;
-  try {
-    await resolveThreadForEvent(entries[0].event);
-    copyResolvedRoute(entries[0].event, entries.map((entry) => entry.event));
-  } catch (error) {
-    resolutionError = error;
+  const event = entries[0].event;
+  const processBatch = async () => {
+    let resolutionError = null;
+    try {
+      await resolveThreadForEvent(event);
+      copyResolvedRoute(event, entries.map((entry) => entry.event));
+    } catch (error) {
+      resolutionError = error;
+    }
+    await processEventsInSession(entries, routeKey, resolutionError);
+  };
+  if (event.group_thread_key && (config.chatRoutes.has(event.chat_id) ||
+      config.topicChatRoutes.get(event.chat_id)?.sessionScope === "chat")) {
+    // The first turn or session recovery can replace the saved Codex task ID.
+    await routeQueue.enqueue(`shared-chat:${event.chat_id}`, processBatch);
+  } else {
+    await processBatch();
   }
-  await processEventsInSession(entries, routeKey, resolutionError);
 }
 
 function enqueueEvent(event) {
@@ -3737,6 +3956,12 @@ function enqueueEventLine(line) {
     return null;
   }
 
+  // A stop request must not wait behind the very turn it interrupts.
+  if (event?.header?.event_type === CARD_ACTION) {
+    return progressCards.handleAction(event).catch(() => {
+      log("error", "处理进度卡片操作失败");
+    });
+  }
   return enqueueEvent(normalizeEvent(event));
 }
 
@@ -3830,11 +4055,16 @@ function eventFromPolledMessage(chatId, message) {
     chat_type: "group",
     message_type: message?.msg_type || "",
     sender_id: senderId,
+    sender_type: message?.sender?.sender_type || "",
     sender_name: polledMessageSenderName(message),
     content: typeof message?.content === "string" ? message.content : "",
     source: "message",
     ingress: "user_poll",
+    mentions: message?.mentions || [],
     lark_thread_id: message?.thread_id || "",
+    native_thread_id: message?.thread_id || "",
+    root_message_id: message?.root_id || "",
+    parent_message_id: message?.parent_id || message?.reply_to || "",
     current_message: message,
   };
 }
@@ -3911,7 +4141,7 @@ async function listPolledMessages(chatId, start, end) {
     throw new Error(`批量读取飞书轮询消息正文失败：${missingMessageIds.join(",")}`);
   }
   return readableRawMessages
-    .map((message) => messagesById.get(message.message_id))
+    .map((message) => ({ ...message, ...messagesById.get(message.message_id) }))
     .filter((message) => isPollableMessage(message, { botOpenId: config.botOpenId }));
 }
 
@@ -3990,7 +4220,6 @@ function consumeLarkEventsOnce() {
       "+subscribe",
       "--event-types",
       config.eventTypes.join(","),
-      "--compact",
       "--format",
       "ndjson",
       "--as",
@@ -4029,7 +4258,7 @@ function consumeLarkEventsOnce() {
 
     const isReadyLine = (line) => line.includes("Connected.") && line.includes("Waiting for events");
     const markReady = () => {
-      if (ready) {
+      if (ready || shuttingDown) {
         return;
       }
       ready = true;
@@ -4183,8 +4412,17 @@ async function main() {
     listPendingOutbound,
     approvePendingOutbound,
     rejectPendingOutbound,
+    isStopping: () => shuttingDown,
   });
   const dashboardUrl = await observability.start();
+  const shutdownRequestPath = path.join(config.stateDir, `shutdown-${shutdownId}.request`);
+  const shutdownWatcher = setInterval(() => {
+    if (existsSync(shutdownRequestPath)) {
+      clearInterval(shutdownWatcher);
+      requestShutdown("service_stop");
+    }
+  }, 250);
+  shutdownWatcher.unref();
   observe({
     direction: "internal",
     kind: "system",
@@ -4215,6 +4453,11 @@ async function main() {
   const runTimer = config.runTimeoutMs > 0
     ? setTimeout(() => requestShutdown("run_timeout"), config.runTimeoutMs)
     : null;
+  // Take the snapshot before accepting new work. Slow card updates must not
+  // delay the event subscription or touch cards created by this process.
+  const cardRecovery = config.replyEnabled && !config.exitAfterReady
+    ? progressCards.recover({ ...state.progressCards }, config.progressCardChatIds, config.progressCardsForAllGroups)
+    : null;
   pollingLoop = config.pollUserMessages ? pollUserMessagesLoop() : null;
 
   try {
@@ -4242,6 +4485,7 @@ async function main() {
       }
     }
   } finally {
+    clearInterval(shutdownWatcher);
     if (runTimer) {
       clearTimeout(runTimer);
     }
@@ -4260,6 +4504,7 @@ async function main() {
   await chatBatchQueue.drain();
   await routeQueue.drain();
   await sessionQueue.drain();
+  await cardRecovery;
   await outboundTail;
   await stateWriteTail;
   observe({

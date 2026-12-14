@@ -1,5 +1,6 @@
-import { spawn } from "node:child_process";
 import readline from "node:readline";
+import { spawnCodexAppServer } from "./codex_executable.mjs";
+import { terminateChildProcess } from "./child_shutdown.mjs";
 
 import { prepareCodexEnvironment } from "./codex_environment.mjs";
 
@@ -17,10 +18,26 @@ function latestFinalMessage(turn, completedMessages) {
   );
 }
 
+function publicUsage(usage) {
+  const counts = (source) => Object.fromEntries(
+    ["totalTokens", "inputTokens", "outputTokens", "cachedInputTokens"]
+      .filter((key) => Number.isFinite(source?.[key]))
+      .map((key) => [key, source[key]]),
+  );
+  return {
+    modelContextWindow: Number.isFinite(usage.modelContextWindow) ? usage.modelContextWindow : null,
+    last: counts(usage.last),
+    total: counts(usage.total),
+  };
+}
+
 export function buildThreadStartParams({ cwd, model, effort }) {
   return {
     cwd,
     model,
+    ...(process.env.GATEWAY_CODEX_FULL_ACCESS === "1"
+      ? { sandbox: "danger-full-access", approvalPolicy: "never" }
+      : {}),
     config: { model_reasoning_effort: effort },
   };
 }
@@ -30,6 +47,9 @@ export function buildThreadResumeParams({ threadId, cwd, model, effort }) {
     threadId,
     cwd,
     model,
+    ...(process.env.GATEWAY_CODEX_FULL_ACCESS === "1"
+      ? { sandbox: "danger-full-access", approvalPolicy: "never" }
+      : {}),
     config: { model_reasoning_effort: effort },
     excludeTurns: true,
   };
@@ -42,6 +62,9 @@ export function buildTurnStartParams({ threadId, input, cwd, model, effort }) {
     cwd,
     model,
     effort,
+    ...(process.env.GATEWAY_CODEX_FULL_ACCESS === "1"
+      ? { sandboxPolicy: { type: "dangerFullAccess" }, approvalPolicy: "never" }
+      : {}),
   };
 }
 
@@ -57,6 +80,7 @@ async function runCodexAppServer(options) {
     model = "gpt-5.6-sol",
     effort = "high",
     timeoutMs,
+    onProgress,
     skipResume = false,
     clientName = "lark-codex-gateway",
     clientTitle = "Lark Codex Gateway",
@@ -65,9 +89,8 @@ async function runCodexAppServer(options) {
 
   const codexEnvironment = await prepareCodexEnvironment(process.env);
 
-  const child = spawn(
-    command,
-    [...prefixArgs, "app-server", "--listen", "stdio://"],
+  const child = await spawnCodexAppServer(
+    { command, prefixArgs },
     {
       cwd,
       env: codexEnvironment.environment,
@@ -80,12 +103,23 @@ async function runCodexAppServer(options) {
   let nextRequestId = 1;
   let stderr = "";
   let exited = false;
+  let activeThreadId = threadId;
   let turnId = null;
+  let interruptRequest = null;
+  let finished = false;
   let timeout = null;
   const pendingRequests = new Map();
   const completedTurns = new Map();
   const turnWaiters = new Map();
   const completedMessages = [];
+
+  const report = async (event) => {
+    try {
+      await onProgress?.(event);
+    } catch {
+      // 进度卡片更新失败时，网关仍需拿到 Codex 的正式回复。
+    }
+  };
 
   const rejectPending = (error) => {
     for (const pending of pendingRequests.values()) {
@@ -97,6 +131,8 @@ async function runCodexAppServer(options) {
     }
     turnWaiters.clear();
   };
+
+  child.stdin.on("error", rejectPending);
 
   const writeMessage = (message) => {
     if (exited || child.stdin.destroyed) {
@@ -112,6 +148,18 @@ async function runCodexAppServer(options) {
       pendingRequests.set(id, { resolve, reject, method });
       writeMessage({ method, id, params });
     });
+  };
+
+  const interrupt = async () => {
+    if (!turnId || exited || finished || completedTurns.has(turnId)) return false;
+    if (!interruptRequest) {
+      interruptRequest = request("turn/interrupt", { threadId: activeThreadId, turnId }).catch((error) => {
+        interruptRequest = null;
+        throw error;
+      });
+    }
+    await interruptRequest;
+    return true;
   };
 
   const waitForTurn = (id) => {
@@ -150,6 +198,11 @@ async function runCodexAppServer(options) {
         error.rpcMethod = pending.method;
         pending.reject(error);
       } else {
+        // 同一批 stdout 数据里可能紧跟进度通知，在读取下一行前先绑定回合。
+        if (pending.method === "turn/start" && message.result?.turn?.id) {
+          turnId = message.result.turn.id;
+          void report({ type: "started", threadId: activeThreadId, turnId, model, effort, interrupt });
+        }
         pending.resolve(message.result);
       }
       return;
@@ -166,18 +219,13 @@ async function runCodexAppServer(options) {
       return;
     }
 
-    if (message.method === "item/completed") {
-      const item = message.params?.item;
-      if (message.params?.turnId === turnId && item?.type === "agentMessage") {
-        completedMessages.push(item);
-      }
-      return;
-    }
+    const params = message.params;
+    if (finished || !activeThreadId || params?.threadId !== activeThreadId) return;
 
     if (message.method === "turn/completed") {
-      const completedTurn = message.params?.turn;
+      const completedTurn = params.turn;
       const completedTurnId = completedTurn?.id;
-      if (!completedTurnId) {
+      if (!completedTurnId || completedTurns.has(completedTurnId)) {
         return;
       }
       completedTurns.set(completedTurnId, completedTurn);
@@ -186,6 +234,23 @@ async function runCodexAppServer(options) {
         turnWaiters.delete(completedTurnId);
         waiter.resolve(completedTurn);
       }
+      return;
+    }
+
+    if (!turnId || params.turnId !== turnId || completedTurns.has(turnId)) return;
+    if (message.method === "item/completed" && params.item?.type === "agentMessage") {
+      const item = params.item;
+      completedMessages.push(item);
+      if (item.phase === "commentary" && typeof item.text === "string") {
+        void report({ type: "commentary", text: item.text });
+      }
+    } else if (message.method === "turn/plan/updated" && Array.isArray(params.plan)) {
+      const plan = params.plan
+        .filter((entry) => typeof entry?.step === "string" && ["pending", "inProgress", "completed"].includes(entry.status))
+        .map(({ step, status }) => ({ step, status }));
+      void report({ type: "plan", plan });
+    } else if (message.method === "thread/tokenUsage/updated" && params.tokenUsage) {
+      void report({ type: "usage", tokenUsage: publicUsage(params.tokenUsage) });
     }
   });
 
@@ -227,7 +292,6 @@ async function runCodexAppServer(options) {
       capabilities: { experimentalApi: true, requestAttestation: false },
     });
     writeMessage({ method: "initialized" });
-    let activeThreadId = threadId;
     let created = false;
     if (activeThreadId && !skipResume) {
       await request("thread/resume", buildThreadResumeParams({
@@ -262,15 +326,19 @@ async function runCodexAppServer(options) {
         input.push({ type: "localImage", path: imagePath });
       }
     }
-    const started = await request(
+    await request(
       "turn/start",
       buildTurnStartParams({ threadId: activeThreadId, input, cwd, model, effort }),
     );
-    turnId = started?.turn?.id;
     if (!turnId) {
       throw new Error("turn/start 响应中缺少 turn.id");
     }
     const completedTurn = await waitForTurn(turnId);
+    if (completedTurn.status === "interrupted") {
+      const error = new Error("Codex 回合已停止");
+      error.code = "TURN_INTERRUPTED";
+      throw error;
+    }
     if (completedTurn.status !== "completed") {
       throw new Error(
         `Codex 回合状态为 ${completedTurn.status}` +
@@ -285,6 +353,8 @@ async function runCodexAppServer(options) {
       threadId: activeThreadId,
     };
   } finally {
+    finished = true;
+    if (turnId) void report({ type: "ended" });
     if (timeout) {
       clearTimeout(timeout);
     }
@@ -296,7 +366,7 @@ async function runCodexAppServer(options) {
       new Promise((resolve) => setTimeout(() => resolve(null), 3000)),
     ]).catch(() => null);
     if (!exitResult && !exited) {
-      child.kill("SIGTERM");
+      await terminateChildProcess(child);
     }
   }
 }

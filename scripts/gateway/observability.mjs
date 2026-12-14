@@ -149,6 +149,7 @@ export async function createObservability(options) {
     listPendingOutbound = null,
     approvePendingOutbound = null,
     rejectPendingOutbound = null,
+    isStopping = () => false,
   } = options;
   await fs.mkdir(stateDir, { recursive: true });
   const eventsPath = path.join(stateDir, "traffic.ndjson");
@@ -243,8 +244,23 @@ export async function createObservability(options) {
     }
   }
 
+  async function readMutationBody(request) {
+    const body = await readJsonBody(request);
+    if (isStopping()) {
+      throw Object.assign(new Error("网关正在完成已接收的任务，请稍后重试"), {
+        statusCode: 503,
+        code: "gateway_stopping",
+      });
+    }
+    return body;
+  }
+
   async function handleRequest(request, response) {
     const url = new URL(request.url || "/", dashboardUrl);
+    if (request.method === "POST" && isStopping()) {
+      sendJson(response, 503, { ok: false, error: "gateway_stopping", detail: "网关正在完成已接收的任务，请稍后重试" });
+      return;
+    }
     if (url.pathname === "/api/messages/retry") {
       if (request.method !== "POST") {
         sendJson(response, 405, { ok: false, error: "method_not_allowed" });
@@ -264,7 +280,7 @@ export async function createObservability(options) {
         return;
       }
       try {
-        const result = await retryInboundMessage(await readJsonBody(request));
+        const result = await retryInboundMessage(await readMutationBody(request));
         sendJson(response, 200, { ok: true, ...result });
       } catch (error) {
         sendJson(response, error.statusCode || 502, {
@@ -294,7 +310,7 @@ export async function createObservability(options) {
         return;
       }
       try {
-        const result = await recallMessage(await readJsonBody(request));
+        const result = await recallMessage(await readMutationBody(request));
         sendJson(response, 200, { ok: true, ...result });
       } catch (error) {
         sendJson(response, error.statusCode || 502, {
@@ -378,7 +394,7 @@ export async function createObservability(options) {
         return;
       }
       try {
-        const result = await sendMessage(await readJsonBody(request));
+        const result = await sendMessage(await readMutationBody(request));
         sendJson(response, 200, { ok: true, ...result });
       } catch (error) {
         sendJson(response, error.statusCode || 502, {
@@ -456,7 +472,10 @@ export async function createObservability(options) {
     subscribers.clear();
     const activeServer = server;
     server = null;
-    await new Promise((resolve) => activeServer.close(resolve));
+    await new Promise((resolve) => {
+      activeServer.close(resolve);
+      activeServer.closeIdleConnections?.();
+    });
   }
 
   return { record, status, start, stop, eventsPath };

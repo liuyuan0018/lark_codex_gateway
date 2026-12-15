@@ -28,7 +28,7 @@ function elapsed(ms) {
 }
 
 // 群内进度只显示短句，隐藏代码、链接和明显含凭证的内容。
-function preview(value, limit) {
+export function preview(value, limit) {
   if (typeof value !== "string") return "";
   const text = value.slice(0, 1200)
     .replace(/```[\s\S]*?(?:```|$)/g, " ")

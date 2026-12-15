@@ -12,6 +12,7 @@ import { loadGatewayConfig, gatewayEnvironment } from "../config.mjs";
 // Each function becomes a fake CLI entry point under a temporary cwd. Neither
 // the real CLI, its credentials nor the user's Codex sessions are used.
 function im() {
+  if (process.argv.includes("+messages-reply")) throw new Error("Unexpected standalone reply");
   console.log(JSON.stringify({data:{reaction_id:"re",message_id:"om_done",
     messages:[{message_id:"om_abc",chat_id:"oc_card",content:"请看列表",sender:{id:"ou_alice",name:"小王"}}]}}));
 }
@@ -20,9 +21,7 @@ function api() {
   const data = process.argv[process.argv.indexOf("--data") + 1];
   const body = JSON.parse(data === "-" ? fs.readFileSync(0,"utf8") : data);
   if (body.msg_type === "text") {
-    if (!body.reply_in_thread) throw new Error("Expected a threaded reply");
-    console.log(JSON.stringify({data:{message_id:"om_text",thread_id:"omt_original"}}));
-    return;
+    throw new Error("Unexpected standalone thread reply");
   }
   fs.appendFileSync("cards", JSON.stringify({method:process.argv[2], card:JSON.parse(body.content)})+"\n");
   console.log(JSON.stringify({data:{message_id:"om_bound"}}));
@@ -121,6 +120,7 @@ async function exerciseSession(t, chatType) {
   const calls = await lines("trace");
   assert.equal(cards.filter(c => c.method === "POST").length, 1);
   assert.ok(cards.some(c => JSON.stringify(c).includes("等你回答")));
+  assert.ok(cards.some(c => c.method === "PATCH" && JSON.stringify(c).includes("已处理 t1")));
   assert.deepEqual(calls.filter(c=>c.method==="thread/resume").map(c=>c.params.threadId),
     [threadId,threadId], stdout + stderr);
   assert.deepEqual(calls.find(c=>c.id===100).result.answers.part.answers, ["列表"]);

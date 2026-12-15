@@ -118,7 +118,8 @@ function mockServer() {
           notify("error", { willRetry: true, error: { message: "private error" } }),
           tool("mcpToolCall", "4"), done("4"),
           tool("commandExecution", "5", { commandActions: [{ type: "search" }, { type: "unknown" }] }),
-          complete("completed"), tool("webSearch", "6"));
+          tool("commandExecution", "history", { command: "pwsh -Command git log private" }),
+          done("history"), complete("completed"), tool("webSearch", "6"));
         return;
       }
       if (scenario === "cancel") {
@@ -266,7 +267,7 @@ test("activity follows parallel items, restores prior work and never copies payl
   const events = [];
   await runMockTurn(t, "activities", event => events.push(event));
   assert.deepEqual(events.filter(event => event.type === "activity"), [
-    "正在查阅文件", "正在修改文件", "正在查阅文件", "", "正在重试", "正在调用工具", "", "正在执行命令", "",
+    "正在查阅文件", "正在修改文件", "正在查阅文件", "", "正在重试", "正在调用工具", "", "正在执行命令", "正在追查版本历史", "正在执行命令", "",
   ].map(text => ({ type: "activity", text })));
   assert.doesNotMatch(JSON.stringify(events), /private/);
 });

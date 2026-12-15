@@ -41,6 +41,14 @@ function activityLabel(item) {
         if (actions.has("listFiles")) return "正在浏览目录";
         if (actions.has("search")) return "正在搜索";
       }
+      // Recognize common shell operations without passing any command text to Feishu.
+      const cmd = typeof item.command === "string" ? item.command : "";
+      if (/\b(?:git\s+(?:log|blame|show)|filelog|annotate)\b/i.test(cmd)) return "正在追查版本历史";
+      if (/\b(?:git\s+diff|diff2|Compare-Object)\b/i.test(cmd)) return "正在对比改动";
+      if (/\b(?:npm\s+(?:test|run check)|node\s+--test|pytest)\b/i.test(cmd)) return "正在运行测试";
+      if (/\b(?:rg|Select-String|grep)\s/i.test(cmd)) return "正在搜索文件内容";
+      if (/\bGet-Content\b/i.test(cmd)) return "正在查阅文件";
+      if (/\bGet-ChildItem\b/i.test(cmd)) return "正在浏览目录";
       return "正在执行命令";
     }
     case "fileChange": return "正在修改文件";

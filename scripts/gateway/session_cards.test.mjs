@@ -81,6 +81,74 @@ function fixture({ records = {}, resume, questionMs = 1500, enqueue } = {}) {
   });
 }
 
+test("a reply during the final card write queues a new turn instead of steering a closed turn", async () => {
+  const f = fixture();
+  const run = await f.start();
+  const patch = f.nextPatch();
+  let release;
+  f.saveGate = new Promise(resolve => { release = resolve; });
+  const finished = run.finish("completed", "第一轮");
+  await patch;
+  const reply = f.handleAction(f.click(typed(f.button("回复"), "继续")));
+  release();
+  await finished;
+  assert.equal(await reply, true);
+  assert.equal(f.resumed.length, 1);
+  assert.deepEqual(f.steers, []);
+});
+
+test("a long chat answer stays complete on the same card without a text reply", async () => {
+  const f = fixture();
+  const run = await f.start();
+  const answer = "结果".repeat(2600) + "结尾";
+  assert.deepEqual(await run.deliver(answer, () => assert.fail("duplicate")), ["om_card1"]);
+  assert.equal(f.calls.at(-1).messageId, "om_card1");
+  assert.ok(f.text().includes(answer));
+});
+
+test("failed and oversized card deliveries fall back once and recovery shows only a notice", async () => {
+  for (const fail of [true, false]) {
+    const f = fixture();
+    const run = await f.start();
+    let calls = 0;
+    f.failSend = fail;
+    const answer = "原文".repeat(fail ? 1 : 3500);
+    const ids = await run.deliver(answer, async () => { calls++; return ["om_text"]; });
+    assert.deepEqual(ids, ["om_text"]);
+    assert.equal(calls, 1);
+    f.failSend = false;
+    await f.recover();
+    assert.match(f.text(), /完整回复已单独发送/);
+    assert.doesNotMatch(f.text(), /原文/);
+  }
+});
+
+test("live progress shows public updates and the active step only for this turn", async () => {
+  const f = fixture();
+  const run = await f.start();
+  const patch = f.nextPatch();
+  run.onProgress({ type: "commentary", text: "已核对 789 个配置，正在确认首次改动。" });
+  run.onProgress({ type: "plan", plan: [
+    { status: "completed", step: "之前的步骤" },
+    { status: "inProgress", step: "对比两个版本" },
+  ] });
+  await patch;
+  assert.match(f.text(), /第 2\/2 步.*对比两个版本.*789/);
+  assert.doesNotMatch(f.text(), /之前的步骤/);
+  assert.doesNotMatch(JSON.stringify(f.records), /对比两个版本|789 个配置/);
+  for (const text of ["token=private", "读取 C:\\private\\log", "git log private"]) {
+    const next = f.nextPatch();
+    run.onProgress({ type: "activity", text: "动作" + text.length });
+    run.onProgress({ type: "commentary", text });
+    run.onProgress({ type: "plan", plan: [{ status: "inProgress", step: text }] });
+    await next;
+    assert.doesNotMatch(f.text(), /private|对比两个版本|789 个配置/);
+  }
+  run.onProgress({ type: "commentary", text: "临时说明" });
+  await run.finish("completed", "完成");
+  assert.doesNotMatch(f.text(), /临时说明/);
+});
+
 test("one card shows both speakers, updates in place, and isolates audiences and sessions", async () => {
   const f = fixture();
   const other = { ...route, sender_id: "ou_bob", sender_name: "小李", content: "顺便看列表" };

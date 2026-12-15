@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { createKeyedQueue } from "./keyed_queue.mjs";
+import { preview } from "./progress_card_view.mjs";
 import { buildSessionCard } from "./session_card_view.mjs";
 
 const makeKey = () => randomBytes(10).toString("hex");
@@ -14,9 +15,15 @@ function scope(e) {
 }
 export { scope as sessionCardScope };
 
-function append(record, text, senderId, name, at) {
+// Only short user-facing updates belong on the live card. Keep them out of the transcript.
+function publicDetail(value, limit) {
+  if (typeof value !== "string" || /(?:[a-z]:[\\/]|[\\/][\w.-]+[\\/]|[\w.-]{32,}|(?:密钥|密码|令牌|凭据|口令)|\b(?:sk-|ou_|oc_|om_)|(?:^|\s)(?:git|rg|curl|powershell|pwsh|p4|npm|python)\s)/i.test(value)) return "";
+  return preview(value, limit);
+}
+
+function append(record, text, senderId, name, at, limit = 1200) {
   if (typeof text !== "string" || !text.trim()) return;
-  record.messages.push({ text: Array.from(text.trim().slice(0, 2400)).slice(0, 1200).join(""),
+  record.messages.push({ text: Array.from(text.trim().slice(0, limit * 2)).slice(0, limit).join(""),
     senderId, author: name || "", time: clock(at) });
   record.messages = record.messages.slice(-8);
 }
@@ -119,8 +126,12 @@ export function createSessionCards({ records, save, send, allowed, resume, enque
         question?.settle(null);
       } else if (change.type === "activity") {
         update({ activity: change.text });
+      } else if (change.type === "commentary" && singleOwner) {
+        update({ progressNote: publicDetail(change.text, 180) });
       } else if (change.type === "plan") {
-        update({ plan: change.plan.map(({status}) => ({status})) });
+        const current = change.plan.find(step => step.status === "inProgress");
+        update({ plan: change.plan.map(({status}) => ({status})),
+          currentStep: singleOwner ? publicDetail(current?.step, 72) : "" });
       }
     }
 
@@ -214,17 +225,38 @@ export function createSessionCards({ records, save, send, allowed, resume, enque
       clearTimeout(timer);
       question?.settle(null);
       await Promise.allSettled(pendingSteers);
-      if (response) append(r, response, "", "Codex", now());
+      if (response) append(r, response, "", "Codex", now(), 6000);
       r.status = status;
       r.time = clock(now());
       view = {};
-      await flush();
+      // Queue replies behind this turn as soon as the final state becomes visible.
       live.delete(scope(r.route));
+      const sent = await flush();
+      return sent ? r.id : null;
+    }
+
+    async function deliver(response, fallback) {
+      if (!turn) return fallback();
+      const notice = "完整回复已单独发送。";
+      if (Array.from(response).length > 6000) {
+        const ids = await fallback();
+        await finish("completed", notice);
+        return ids;
+      }
+      const id = await finish("completed", response);
+      if (id) return [id];
+      const ids = await fallback();
+      // A recovered card must not repeat the separately delivered answer.
+      if (r.id && r.dirty) {
+        r.messages.at(-1).text = notice;
+        await flush();
+      }
+      return ids;
     }
     function delivering() {
       if (r && !closed) r.status = "delivering";
     }
-    return { onProgress, onUserInput, delivering, finish };
+    return { onProgress, onUserInput, delivering, finish, deliver };
   }
 
   function formText(action, field) {

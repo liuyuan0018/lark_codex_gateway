@@ -3691,15 +3691,24 @@ async function processEventBatch(events, options = {}) {
       return;
     }
     try {
-      replyIds = await replyToLark(primaryEvent, response, contexts.at(-1));
-      await progress?.finish("completed", response);
+      let updatedCard = Boolean(progress?.deliver);
+      const sendReply = () => {
+        updatedCard = false;
+        return replyToLark(primaryEvent, response, contexts.at(-1));
+      };
+      if (progress?.deliver) {
+        replyIds = await progress.deliver(response, sendReply);
+      } else {
+        replyIds = await sendReply();
+        await progress?.finish("completed");
+      }
       observe({
         ...eventObservationFields(primaryEvent),
         ...batchFields,
         direction: "outbound",
         stage: "sent",
         status: "success",
-        summary: primaryEvent.source === "doc_comment" ? "已回复文档评论" : "已回复飞书消息",
+        summary: updatedCard ? "已更新会话卡回复" : primaryEvent.source === "doc_comment" ? "已回复文档评论" : "已回复飞书消息",
         content: response,
         destinationIds: replyIds,
         durationMs: Date.now() - startedAt,

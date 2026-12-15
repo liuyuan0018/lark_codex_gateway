@@ -99,12 +99,14 @@ function authorLine({ author, senderId, time }, peers) {
   };
 }
 
-function discussion(messages, limit) {
+function discussion(messages, limit, completed) {
   const recent = [];
   if (Array.isArray(messages)) {
     for (let i = messages.length - 1; i >= 0 && recent.length < 8; i--) {
       const entry = messages[i];
-      const body = text(entry?.text, recent.length < 3 ? limit : Math.min(limit, 300));
+      // Shrink earlier discussion first. Never silently shorten the final answer.
+      const finalAnswer = completed && i === messages.length - 1 && !entry?.senderId && entry?.author === "Codex";
+      const body = text(entry?.text, finalAnswer ? 6000 : recent.length < 3 ? limit : Math.min(limit, 300));
       if (!body) continue;
       const senderId = typeof entry.senderId === "string" && /^ou_[a-zA-Z0-9_-]{1,64}$/.test(entry.senderId)
         ? entry.senderId : "";
@@ -168,6 +170,12 @@ export function buildSessionCard(view) {
   const title = text(view.title, 72, true) || "Codex 会话";
   const summary = text(view.summary, 240);
   const top = [titleRow(title, view.diffUrl), statusRow(view)];
+  if (view.status === "running" && !view.question) {
+    const step = text(view.currentStep, 72, true);
+    const note = text(view.progressNote, 180, true);
+    if (step) top.push(line("当前步骤 · " + step));
+    if (note && note !== step) top.push(line(note));
+  }
   if (summary) top.push(line(summary));
   const bottom = [];
   if (view.question) bottom.push(questionForm(view.question));
@@ -195,7 +203,7 @@ export function buildSessionCard(view) {
       config: { width_mode: "default", update_multi: true, enable_forward: false, summary: { content: title } },
       body: {
         direction: "vertical", vertical_spacing: "8px", padding: "12px 16px 16px 16px",
-        elements: [...top, ...discussion(view.messages, limit), ...bottom],
+        elements: [...top, ...discussion(view.messages, limit, view.status === "completed"), ...bottom],
       },
     };
     if (Buffer.byteLength(JSON.stringify(card)) <= 30000) return card;

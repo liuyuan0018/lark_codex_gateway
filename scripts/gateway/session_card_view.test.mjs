@@ -4,7 +4,7 @@ import test from "node:test";
 import { buildSessionCard } from "./session_card_view.mjs";
 
 // Example session with a reusable LAN review snapshot and a pending Codex question.
-const key = "0123456789abcdef0123";
+const key = "demo-card";
 const threadId = "01234567-89ab-cdef-0123-456789abcdef";
 const diffUrl = "http://10.0.0.7:57248/diff/cl/123/pending/?left=base&right=abc&path=demo.xlsx";
 const example = {
@@ -15,7 +15,7 @@ const example = {
   })),
 };
 const question = {
-  key: "abcdef0123456789abcd", question: "要先看哪一项？", isOther: true, isBlocking: true,
+  key: "demo-question", question: "要先看哪一项？", isOther: true, isBlocking: true,
   options: [{ label: "改动范围", description: "列出涉及的页面" }, { label: "验证结果" }],
 };
 

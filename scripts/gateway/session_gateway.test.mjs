@@ -43,7 +43,8 @@ function event() {
     if (!state.sessionCards?.om_bound) return;
     const rows = fs.readFileSync("cards","utf8").trim().split("\n");
     const card = JSON.parse(rows.at(-1)).card;
-    const buttons = card.body.elements.filter(x=>x.tag==="form").flatMap(x=>x.elements.filter(i=>i.tag==="button"));
+    const flatten = node => [node, ...(node.elements ?? node.columns ?? []).flatMap(flatten)];
+    const buttons = card.body.elements.filter(x=>x.tag==="form").flatMap(flatten).filter(i=>i.tag==="button");
     const answer = buttons.find(b=>b.name.startsWith("ask_"));
     const reply = buttons.find(b=>b.name.startsWith("reply_"));
     const send = (name,text)=>emit({header:{event_type:"card.action.trigger",event_id:"callback"+step},

@@ -47,7 +47,7 @@ function columns(left, right, width) {
 // Sharing URLs come from local-diff, never from chat text. Only literal LAN addresses
 // are verifiable here. Keep the pinned snapshot query intact on every platform.
 function titleRow(title, diffUrl) {
-  const heading = line(title, { text_size: "heading-2" });
+  const heading = line(title);
   if (typeof diffUrl !== "string" || diffUrl.length > 2048 || /[\s\\]/.test(diffUrl)) return heading;
   let url;
   try { url = new URL(diffUrl); } catch { return heading; }
@@ -114,25 +114,36 @@ function discussion(messages, limit, completed) {
     }
   }
   if (!recent.length) return [];
-  const rows = recent.map((message) => [authorLine(message, recent), line(message.body)]);
-  const elements = [line("最近讨论"), ...rows.slice(-3).flat()];
-  const older = rows.slice(0, -3);
-  if (older.length) elements.push({
-    tag: "collapsible_panel", expanded: false, vertical_spacing: "8px",
+  function row(message, body = message.body) {
+    const author = authorLine(message, recent);
+    // Keep resolved person chips separate from untrusted plain text.
+    return author.tag === "markdown" ? [author, line(body)] : [line(author.text.content + "　" + body)];
+  }
+  const latest = recent.at(-1);
+  const preview = text(latest.body, 120, true);
+  const elements = row(latest, preview);
+  const older = recent.slice(0, -1);
+  const labels = older.length ? ["更早的 " + older.length + " 条消息"] : [];
+  if (preview !== latest.body) {
+    labels.push("最新消息全文");
+    older.push(latest);
+  }
+  if (older.length) elements.unshift({
+    tag: "collapsible_panel", expanded: false, vertical_spacing: "4px",
     header: {
-      title: plain("更早的 " + older.length + " 条消息"), width: "fill", vertical_align: "center",
+      title: plain(labels.join(" · ")), width: "fill", vertical_align: "center",
       icon: { tag: "standard_icon", token: "down-small-ccm_outlined", color: "grey" },
       icon_position: "right", icon_expanded_angle: 180,
     },
-    elements: older.flat(),
+    elements: older.flatMap(message => row(message)),
   });
   return elements;
 }
 
-function input(name, placeholder, required) {
+function input(name, placeholder, required, multiline = true) {
   return {
-    tag: "input", name, placeholder: plain(placeholder), input_type: "multiline_text",
-    width: "fill", rows: 2, max_length: 300, required,
+    tag: "input", name, placeholder: plain(placeholder), input_type: multiline ? "multiline_text" : "text",
+    width: "fill", ...(multiline ? { rows: 2 } : {}), max_length: 300, required,
   };
 }
 
@@ -180,12 +191,11 @@ export function buildSessionCard(view) {
   const bottom = [];
   if (view.question) bottom.push(questionForm(view.question));
   bottom.push({
-    tag: "form", name: "discussion_" + id, direction: "horizontal",
-    horizontal_spacing: "8px", vertical_align: "center",
-    elements: [
-      input("reply_text", "说说你的想法…", true),
-      submit("reply_" + id, "回复", "primary_filled"),
-    ],
+    tag: "form", name: "discussion_" + id, direction: "vertical",
+    elements: [columns(
+      input("reply_text", "说说你的想法…", true, false),
+      submit("reply_" + id, "回复", "primary_filled"), "64px",
+    )],
   });
   if (view.status === "running" && typeof view.stopToken === "string" && view.stopToken.trim()) {
     bottom.push({
@@ -200,9 +210,9 @@ export function buildSessionCard(view) {
   for (const limit of [1200, 450, 120]) {
     const card = {
       schema: "2.0",
-      config: { width_mode: "default", update_multi: true, enable_forward: false, summary: { content: title } },
+      config: { width_mode: "fill", update_multi: true, enable_forward: false, summary: { content: title } },
       body: {
-        direction: "vertical", vertical_spacing: "8px", padding: "12px 16px 16px 16px",
+        direction: "vertical", vertical_spacing: "4px", padding: "8px 12px 8px 12px",
         elements: [...top, ...discussion(view.messages, limit, view.status === "completed"), ...bottom],
       },
     };

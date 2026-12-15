@@ -23,9 +23,10 @@ function children(node) {
   return [node, ...(node.columns || []).flatMap(children), ...(node.elements || []).flatMap(children)];
 }
 
-test("default layout keeps three attributed messages visible, older ones folded, and one reply action", () => {
+test("full-width layout keeps the latest attributed message visible, older ones folded, and one reply action", () => {
   const card = buildSessionCard(example);
   assert.equal(card.schema, "2.0");
+  assert.equal(card.config.width_mode, "fill");
   assert.equal(card.config.update_multi, true);
   assert.equal(card.config.enable_forward, false);
   const [head, status, summary] = card.body.elements;
@@ -36,21 +37,34 @@ test("default layout keeps three attributed messages visible, older ones folded,
   assert.equal(card.body.elements.at(-1).text.content, "Codex Session ID　" + threadId);
   const folded = card.body.elements.find((el) => el.tag === "collapsible_panel");
   assert.equal(folded.expanded, false);
-  assert.match(folded.header.title.content, /5 条/);
+  assert.match(folded.header.title.content, /7 条/);
   for (const [i, message] of example.messages.entries()) {
-    const fields = i < 5 ? folded.elements : card.body.elements;
-    const pos = fields.findIndex((el) => el.text?.content === message.text);
-    assert.equal(fields[pos - 1].text.content, message.author + "　" + message.time);
+    const fields = i < 7 ? folded.elements : card.body.elements;
+    const expected = [message.author, message.time, message.text].join("　");
+    assert.ok(fields.some(el => el.text?.content === expected));
   }
   const [reply] = card.body.elements.filter((el) => el.tag === "form");
   assert.equal(reply.name, "discussion_" + key);
-  const [input, button] = reply.elements;
+  const [row] = reply.elements;
+  assert.equal(row.tag, "column_set");
+  const [input, button] = row.columns.map(col => col.elements[0]);
+  assert.equal(input.input_type, "text");
+  assert.equal(input.rows, undefined);
   assert.equal(input.name, "reply_text");
   assert.equal(input.required, true);
   assert.equal(input.max_length, 300);
   assert.equal(button.name, "reply_" + key);
   assert.equal(button.form_action_type, "submit");
   assert.deepEqual(children(card.body).filter((el) => el.tag === "button"), [button]);
+});
+
+test("a long final answer remains intact behind a single-line preview", () => {
+  const answer = "Summary\n" + "x".repeat(5992);
+  const card = buildSessionCard({ key, status: "completed", messages: [{ author: "Codex", text: answer }] });
+  const panel = card.body.elements.find(el => el.tag === "collapsible_panel");
+  assert.equal(panel.expanded, false);
+  assert.ok(panel.elements[0].text.content.endsWith(answer));
+  assert.ok(card.body.elements.some(el => el.text?.content.startsWith("Codex　Summary ") && el.text.content.endsWith("…")));
 });
 
 test("all clients open the same pinned private LAN URL, unsafe or loopback hosts are omitted", () => {
@@ -129,15 +143,15 @@ test("only validated open IDs enter person markup, distinct senders with the sam
   assert.match(rich[0].content, /<person id='ou_user333333' show_name=true show_avatar=false>/);
   assert.match(rich[0].content, /333333　12:35/);
   assert.doesNotMatch(rich[0].content, /<at/);
-  for (const suffix of ["111111", "222222"]) assert.ok(elements.some((el) => el.text?.content === "小叶　· " + suffix));
-  assert.equal(elements.filter((el) => el.text?.content.includes(injection) && el.text.tag === "plain_text").length, 4);
+  for (const suffix of ["111111", "222222"]) assert.ok(elements.some((el) => el.text?.content.startsWith("小叶　· " + suffix + "　")));
+  assert.equal(elements.filter(el => el.text?.tag === "plain_text").reduce((n, el) => n + el.text.content.split(injection).length - 1, 0), 4);
 });
 
 test("same-name senders sharing an ID suffix stay distinct within a conversation", () => {
   const messages = ["ou_a123456", "ou_b123456", "ou_a123456"].map((senderId) => ({
     senderId, author: "小叶", text: "请再核对一下。",
   }));
-  const labels = buildSessionCard({ key, messages }).body.elements
+  const labels = children(buildSessionCard({ key, messages }).body)
     .map((el) => el.text?.content).filter((label) => label?.startsWith("小叶"));
   assert.equal(labels.length, 3);
   assert.notEqual(labels[0], labels[1]);

@@ -73,7 +73,8 @@ function fixture({ records = {}, resume, questionMs = 1500, enqueue } = {}) {
       };
     },
     button(label) {
-      const nodes = f.calls.at(-1).card.body.elements.flatMap(node => node.tag === "form" ? node.elements : [node]);
+      const flatten = node => [node, ...(node.elements ?? node.columns ?? []).flatMap(flatten)];
+      const nodes = flatten(f.calls.at(-1).card.body);
       return nodes.find(node => node.tag === "button" && node.text.content === label);
     },
     text: () => JSON.stringify(f.calls.at(-1).card),
@@ -359,7 +360,7 @@ test("bad actors, forged form names, invalid text and revoked access fail closed
   assert.equal(await f.handleAction(f.click(typed(reply, markup))), true);
   await run.finish("completed");
   const body = f.calls.at(-1).card.body.elements;
-  assert.ok(body.some(node => node.text?.tag === "plain_text" && node.text.content === markup));
+  assert.ok(body.some(node => node.text?.tag === "plain_text" && node.text.content.endsWith(markup)));
 });
 
 test("a revoked or expired binding is checked again when an idle reply reaches the queue", async () => {

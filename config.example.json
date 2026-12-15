@@ -8,6 +8,7 @@
   "dashboardPort": 47931,
   "enableDocComments": false,
   "replyEnabled": true,
+  "sessionCardsEnabled": true,
   "pollUserMessages": false,
   "pollIntervalMs": 5000,
   "allowUnconfiguredChats": false,

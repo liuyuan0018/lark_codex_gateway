@@ -19,6 +19,7 @@ import {
 import { createInboundDeduplicator } from "./inbound_dedup.mjs";
 import { createKeyedBatchQueue } from "./keyed_batch_queue.mjs";
 import { createKeyedQueue } from "./keyed_queue.mjs";
+import { createSessionCards, sessionCardScope } from "./session_cards.mjs";
 import { runWithLarkRateLimitRetry } from "./lark_rate_limit_retry.mjs";
 import {
   MESSAGE_STATUS_REACTIONS,
@@ -256,6 +257,7 @@ const config = {
   ),
   allowedChatIds: readSet("LARK_ALLOWED_CHAT_IDS"),
   progressCardsForAllGroups: readBoolean("LARK_PROGRESS_CARDS_FOR_ALL_GROUPS", true),
+  sessionCardsEnabled: readBoolean("LARK_SESSION_CARDS_ENABLED", true),
   progressCardChatIds: readSet("LARK_PROGRESS_CARD_CHAT_IDS"),
   allowUnconfiguredChats: readBoolean("LARK_ALLOW_UNCONFIGURED_CHATS", false),
   chatRoutes: readChatRoutes("LARK_CHAT_ROUTES"),
@@ -333,6 +335,7 @@ let state = {
   pollCursors: {},
   pendingOutbound: {},
   progressCards: {},
+  sessionCards: {},
 };
 let inboundDeduplicator = createInboundDeduplicator({ maxSavedIds: MAX_SAVED_DEDUP_IDS });
 const routeQueue = createKeyedQueue();
@@ -443,6 +446,8 @@ function getRuntimeStatus() {
     shutdownId,
     subscriptionProcessId: larkConsumer?.pid || null,
     progressCardsForAllGroups: config.progressCardsForAllGroups,
+    sessionCardsEnabled: config.sessionCardsEnabled,
+    sessionCardCount: Object.keys(state.sessionCards).length,
     progressCardChatIds: [...config.progressCardChatIds],
     subscriptionProcessGroupId: larkConsumerProcessGroupId,
     gatewayVersion: pluginManifest.version,
@@ -663,6 +668,7 @@ async function loadState() {
         pollCursors,
         pendingOutbound,
         progressCards: { ...parsed.progressCards },
+        sessionCards: { ...parsed.sessionCards },
       };
     }
   } catch (error) {
@@ -1145,7 +1151,7 @@ async function runLarkJson(args, timeoutMs = 30000, options = {}) {
   }
 }
 
-const progressCards = createProgressCards({
+const cardTransport = {
   async send({ event, messageId, card }) {
     const { args, input } = progressCardRequest({ event, messageId, card });
     const { value } = await runWithLarkRateLimitRetry(() => runCommand(
@@ -1177,7 +1183,68 @@ const progressCards = createProgressCards({
   onError(stage, error) {
     log("error", "进度卡片操作失败", { stage, code: error.code || error.name });
   },
+};
+const progressCards = createProgressCards(cardTransport);
+
+// A saved card is a destination, not an access grant. Recheck the current route
+// and sender policy before resuming it. Never let an old card start a replacement.
+function allowedCardRoute(route, initialThread) {
+  if (!config.replyEnabled || !config.sessionCardsEnabled || !THREAD_ID_PATTERN.test(route.codex_thread_id) ||
+      !/^ou_[\w-]+$/.test(route.sender_id) || route.source !== "message" || route.ingress !== "bot_event" ||
+      topicReplyNeedsApproval(route) || (!config.progressCardChatIds.has(route.chat_id) &&
+        !(route.chat_type === "group" && config.progressCardsForAllGroups))) return false;
+  const fixed = config.chatRoutes.get(route.chat_id);
+  const topic = config.topicChatRoutes.get(route.chat_id);
+  if (Boolean(fixed) !== (route.codex_route_type === "fixed_chat_route") ||
+      Boolean(topic) !== ["chat_assignment_shared", "topic_thread_assignment", "message_thread_assignment"].includes(route.codex_route_type) ||
+      (topic && (topic.sessionScope === "chat") !== (route.codex_route_type === "chat_assignment_shared"))) return false;
+  const bound = fixed || persistedSessionAssignment(route);
+  if (!bound?.threadId || (bound.threadId !== route.codex_thread_id && bound.threadId !== initialThread)) return false;
+  // Reuse the original accepted mention, never a mention supplied in a form.
+  return acceptsMessageEvent({ ...route, content: route.mentioned && config.botName ? "@" + config.botName : "回复",
+    mentions: route.mentioned && config.botOpenId ? [{ id: { open_id: config.botOpenId } }] : [] }).accepted;
+}
+
+const sessionCards = createSessionCards({
+  send: cardTransport.send,
+  records: () => state.sessionCards,
+  save: saveState,
+  allowed: allowedCardRoute,
+  enqueue: sessionQueue.enqueue,
+  async resume(event, run) {
+    const thread = event.codex_thread_id;
+    runtimeStatus.activeSessionEvents.set(thread, event.event_id);
+    try {
+      const response = await askCodex(event, null, {
+        prompt: ["飞书会话卡回复，继续本会话。", "发送人 " + event.sender_id,
+          "显示名 " + JSON.stringify(event.sender_name || ""), "会话 " + event.chat_id,
+          "话题 " + (event.group_thread_key || event.lark_thread_id || event.native_thread_id || event.root_message_id || ""),
+          "以下为用户原话", event.content].join("\n"),
+        onProgress: run.onProgress, onUserInput: run.onUserInput,
+      });
+      return shouldSuppressReply(response) ? "" : response;
+    } finally {
+      runtimeStatus.activeSessionEvents.delete(thread);
+    }
+  },
+  onError(stage) { log("error", "会话卡操作失败", { stage }); },
 });
+
+function sessionCardRoute(event) {
+  return { ...approvalEventSnapshot(event), sender_name: event.sender_name,
+    sender_type: event.sender_type, root_message_id: event.root_message_id,
+    native_thread_id: event.native_thread_id || event.current_message?.thread_id || "",
+    mentioned: eventMentionsCurrentBot(event) };
+}
+
+function canContinueSessionCard(events) {
+  const last = events.at(-1);
+  const existing = sessionCards.has(last);
+  return config.sessionCardsEnabled &&
+    events.every(e => e.source === "message" && e.ingress === "bot_event" && e.sender_type === "user" &&
+      e.chat_id === last.chat_id && (existing || e.chat_type === "p2p" || eventMentionsCurrentBot(e)) &&
+      allowedCardRoute(sessionCardRoute(e)));
+}
 
 const messageStatusReactions = createMessageStatusReactionController({
   createReaction: (messageId, emojiType) => runLarkJson([
@@ -2503,6 +2570,7 @@ async function askCodex(event, context, options = {}) {
     prompt: buildPrompt(),
     localImages,
     onProgress: options.onProgress,
+    onUserInput: options.onUserInput,
     cwd: config.codexWorkdir,
     ...codexSettingsForRoute(config, route),
     timeoutMs: config.codexTimeoutMs,
@@ -2546,7 +2614,7 @@ async function askCodex(event, context, options = {}) {
       "message_thread_assignment",
       "group_thread_assignment",
     ].includes(event.codex_route_type);
-    if (!routeCanPersistReplacement || !isInvalidPersistedThreadReference(error)) {
+    if (event.from_session_card || !routeCanPersistReplacement || !isInvalidPersistedThreadReference(error)) {
       throw error;
     }
     const previousThreadId = event.codex_thread_id;
@@ -3377,7 +3445,7 @@ async function processEventBatch(events, options = {}) {
     needsApproval: topicReplyNeedsApproval,
     mentionsBot: eventMentionsCurrentBot,
   });
-  const progress = showProgress ? progressCards.begin(primaryEvent, codexSettingsForRoute(config,
+  let progress = showProgress && !config.sessionCardsEnabled ? progressCards.begin(primaryEvent, codexSettingsForRoute(config,
     config.chatModelOverrides.get(primaryEvent.chat_id) || config.topicChatRoutes.get(primaryEvent.chat_id),
   )) : null;
   try {
@@ -3465,8 +3533,13 @@ async function processEventBatch(events, options = {}) {
     await updateTopicThreadSetup(setupEvent, "running", setupContext);
     setupEvent.codex_topic_setup_started = setupEvent.codex_topic_setup === true;
     const localImages = [...new Set(events.flatMap((event) => event.local_image_paths || []))];
+    if (config.sessionCardsEnabled && (showProgress || canContinueSessionCard(events)) &&
+        events.every(event => sessionCardScope(event) === sessionCardScope(primaryEvent))) {
+      progress = sessionCards.begin(events, sessionCardRoute(primaryEvent));
+    }
     response = await askCodex(setupEvent, setupContext, {
       onProgress: progress?.onProgress,
+      onUserInput: progress?.onUserInput,
       buildPrompt: () => primaryEvent.source === "doc_comment"
         ? buildCodexPrompt(primaryEvent, contexts.at(-1))
         : buildMessageBatchPrompt(events, contexts),
@@ -3619,7 +3692,7 @@ async function processEventBatch(events, options = {}) {
     }
     try {
       replyIds = await replyToLark(primaryEvent, response, contexts.at(-1));
-      await progress?.finish("completed");
+      await progress?.finish("completed", response);
       observe({
         ...eventObservationFields(primaryEvent),
         ...batchFields,
@@ -3956,11 +4029,15 @@ function enqueueEventLine(line) {
     return null;
   }
 
-  // A stop request must not wait behind the very turn it interrupts.
+  // Interrupt, steer and question answers must not wait behind their own turn.
   if (event?.header?.event_type === CARD_ACTION) {
-    return progressCards.handleAction(event).catch(() => {
-      log("error", "处理进度卡片操作失败");
-    });
+    if (!config.replyEnabled) return null;
+    const task = (async () => {
+      if (sessionCards.owns(event.event?.context?.open_message_id)) return sessionCards.handleAction(event);
+      return progressCards.handleAction(event);
+    })().catch(() => log("error", "处理会话卡片操作失败")).finally(() => inboundTasks.delete(task));
+    inboundTasks.add(task);
+    return task;
   }
   return enqueueEvent(normalizeEvent(event));
 }
@@ -4456,7 +4533,8 @@ async function main() {
   // Take the snapshot before accepting new work. Slow card updates must not
   // delay the event subscription or touch cards created by this process.
   const cardRecovery = config.replyEnabled && !config.exitAfterReady
-    ? progressCards.recover({ ...state.progressCards }, config.progressCardChatIds, config.progressCardsForAllGroups)
+    ? Promise.all([progressCards.recover({ ...state.progressCards }, config.progressCardChatIds, config.progressCardsForAllGroups),
+      config.sessionCardsEnabled && sessionCards.recover()])
     : null;
   pollingLoop = config.pollUserMessages ? pollUserMessagesLoop() : null;
 

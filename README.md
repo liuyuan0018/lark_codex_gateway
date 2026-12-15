@@ -159,6 +159,7 @@ Start with [`config.example.json`](config.example.json). The most important fiel
 | `commandSenderIds` | Users whose explicit `@Bot` requests must receive a Codex response. |
 | `progressCardsForAllGroups` | Defaults to `true` for all authorized groups. Grants no chat access. |
 | `progressCardChatIds` | Additional chat IDs. Defaults to an empty list. Direct chats require an explicit ID. |
+| `sessionCardsEnabled` | Defaults to `true`. Set to `false` to keep a separate progress card for each request. |
 | `chatRoutes` | Fixed ordinary-chat bindings to existing Codex task UUIDs. |
 | `topicChatRoutes` | Threaded polling configuration, including optional regular-chat opt-in, project Skill, initialization prompt, reply approval policy, and `sessionScope` (`thread` by default or `chat` to share one Codex task across the whole chat). Each route can override `codexModel` and `codexReasoningEffort` independently for new and resumed turns. |
 | `pollUserMessages` | Enables user-identity polling for `topicChatRoutes` only. It accepts user and external-app messages while excluding this gateway Bot's own messages. |
@@ -168,11 +169,15 @@ Start with [`config.example.json`](config.example.json). The most important fiel
 
 ### Task progress cards
 
-To limit cards to specific chats, set `progressCardsForAllGroups` to `false`, list those chats in `progressCardChatIds` and restart the gateway. The existing reactions still acknowledge receipt and processing. After three seconds the bot posts a shared card in the same discussion. It combines changes every three seconds and updates the final state immediately. The card shows public updates, plan steps, the model, reasoning effort and available usage metrics. Context usage measures how much of the model window was used. The normal text reply is independent of card delivery.
+A session card follows one Codex session in one chat and discussion. It shows the session ID, the current activity or plan step, and the latest three messages with names and times. Expand the discussion to see up to five earlier messages. The gateway uses native Codex events and combines routine updates every two seconds. Questions and final states update immediately. No extra model calls are needed.
 
-Cards are limited to direct bot messages and explicit group mentions. Mixed-sender batches, approval routes, passive follow-ups, polling, document comments and disabled replies are excluded. Allow the same bot to send and update shared cards. For **Stop task**, enable the `card.action.trigger` long-connection callback in Feishu Developer Console under Events and Callbacks. The gateway uses its existing subscription. Only the requester can stop the running turn from the matching card in that chat. Completed operations remain in effect.
+To limit cards to selected chats, set `progressCardsForAllGroups` to `false`, add chat IDs to `progressCardChatIds` and restart the gateway. Direct chats always require an explicit ID. Allow the bot to send and update shared cards and enable the `card.action.trigger` long-connection callback in Feishu Developer Console. The gateway uses its existing subscription.
 
-The gateway saves the card message ID, chat ID, chat type and start time in `state.json` under `progressCards`. On restart it marks outstanding cards as interrupted and retries any failed final updates without running the task again.
+- A direct bot message or an explicit group mention starts a card. Accepted follow-ups can reuse it. The gateway skips batches spanning discussions, routes requiring reply approval, polling, document comments and chats with replies disabled.
+- The latest requester can reply on the card. During a turn the gateway uses `turn/steer`. When idle it resumes the same session. A stale binding cannot create a replacement session. Normal chat messages still receive the usual text reply.
+- Questions appear one at a time and expire after five minutes each. Secret questions stay off the card. Only the current requester can stop a task. Mixed-sender batches omit questions and stop controls.
+
+Keep `state.json` private. Its `sessionCards` entries include route and sender identifiers, up to eight recent messages, and callback IDs for deduplication. Bindings expire after 14 days. On restart the gateway removes invalid bindings, marks unfinished turns interrupted and retries failed card updates without replaying tasks. Health reports `sessionCardsEnabled` and `sessionCardCount`.
 
 ### Topic route example
 

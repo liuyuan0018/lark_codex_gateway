@@ -159,6 +159,7 @@ codex plugin add lark-codex-gateway@lark-codex-gateway
 | `commandSenderIds` | 这些用户明确 `@Bot` 时，Codex 必须处理并回复。 |
 | `progressCardsForAllGroups` | 默认 `true`，为所有已获准的群开启进度卡片，不改变访问权限。 |
 | `progressCardChatIds` | 额外开启卡片的会话 ID，默认留空。私聊仍须列出 ID。 |
+| `sessionCardsEnabled` | 默认 `true`，同一讨论复用会话卡。设为 `false` 可恢复每次请求单独发进度卡。 |
 | `chatRoutes` | 把普通群固定绑定到当前机器已有的 Codex 任务 UUID。 |
 | `topicChatRoutes` | 配置线程化轮询、普通群显式开关、项目 Skill、初始化提示词、回复授权策略和 `sessionScope`（默认 `thread`，可设为 `chat` 共享整个群的任务）。每个群可分别指定 `codexModel` 和 `codexReasoningEffort`，用于新任务和已有任务的下一轮请求。 |
 | `pollUserMessages` | 只为 `topicChatRoutes` 启用用户身份轮询；接收用户和其他应用消息，并排除网关 Bot 自己的消息。 |
@@ -168,11 +169,15 @@ codex plugin add lark-codex-gateway@lark-codex-gateway
 
 ### 任务进度卡片
 
-如需仅为指定会话开启卡片，将 `progressCardsForAllGroups` 设为 `false`，在 `progressCardChatIds` 中列出会话 ID，然后重启网关。网关保留收到和处理中的表情。开始处理 3 秒后仍未结束的任务会在原讨论中生成一张共享卡片。网关每 3 秒至多合并更新一次，任务结束时立即更新。公开进度、当前步骤、模型、档位和用量按实际收到的数据展示。上下文占用表示本次用量相对模型窗口的比例。网关仍单独发送正式回复，卡片发送失败不影响正式回复。
+同一聊天、同一话题中的一个 Codex 会话共用一张卡。卡上显示会话 ID、当前动作或计划步序，以及最近 3 条消息的发言人、时间和原话。展开可再看最多 5 条。运行状态来自 Codex 原生事件，常规变化每 2 秒合并更新，提问和结束状态立即更新，无需额外调用模型。
 
-仅处理 Bot 直接收到的用户私聊和群内明确 @Bot 的请求。多人合批、需审批的回复、被动监听、轮询、文档评论以及已禁用回复的会话不发卡。更新卡片要求同一 Bot 有共享卡片发送和更新权限。要使用「停止任务」，在飞书开发者后台的「事件与回调 → 回调配置」启用长连接回调 `card.action.trigger`。网关使用现有长连接接收回调。仅原发起人能从对应群的当前卡片停止本轮任务，停止不会撤销已完成的操作。
+若只为指定聊天启用卡片，将 `progressCardsForAllGroups` 设为 `false`，在 `progressCardChatIds` 列出会话 ID，然后重启网关。私聊必须明确列出 ID。允许同一 Bot 发送和更新共享卡片，并在飞书开发者后台「事件与回调 → 回调配置」启用长连接回调 `card.action.trigger`。网关复用现有订阅。
 
-网关在 `state.json` 的 `progressCards` 中记录待结束卡片的消息 ID、会话 ID、会话类型和开始时间。重启时，网关将未结束的卡片标为中断，补发此前更新失败的结束状态，不重新执行任务。
+- 私聊 Bot 或在群里明确 @Bot 可发起会话卡，后续获准的同话题消息可复用。跨话题合批、需审批的回复、轮询、文档评论和禁用回复的聊天不发会话卡。
+- 最近一次请求的发起人可以在卡片内回复。运行中用 `turn/steer` 追加，空闲时在原会话开启下一回合。绑定失效时不会另开会话。直接从聊天发出的普通消息仍会收到文字回复。
+- Codex 有问题时逐题展示，每题保留 5 分钟。敏感输入不上卡。仅当轮发起人可以停止任务。多人合批时不显示提问和停止按钮。
+
+请妥善保管 `state.json`。其中的 `sessionCards` 会保存路由、发送人标识、最多 8 条最近消息和用于去重的回调编号。绑定有效期为 14 天。网关重启时清理无效绑定，将未结束的回合标为中断，重试此前失败的卡片更新，不重复执行任务。健康检查返回 `sessionCardsEnabled` 和 `sessionCardCount`。
 
 ### 话题群配置示例
 

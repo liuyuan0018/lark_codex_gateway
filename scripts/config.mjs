@@ -217,6 +217,9 @@ function normalizeConfig(raw, configPath) {
   if (raw.progressCardsForAllGroups !== undefined && typeof raw.progressCardsForAllGroups !== "boolean") {
     throw new Error("progressCardsForAllGroups must be a boolean");
   }
+  if (raw.sessionCardsEnabled !== undefined && typeof raw.sessionCardsEnabled !== "boolean") {
+    throw new Error("sessionCardsEnabled must be a boolean");
+  }
   const progressCardChatIds = stringArray(raw.progressCardChatIds, "progressCardChatIds") ?? [];
   for (const chatId of progressCardChatIds) {
     if (!CHAT_ID_PATTERN.test(chatId)) throw new Error("progressCardChatIds 包含无效的飞书 chat_id");
@@ -273,6 +276,7 @@ function normalizeConfig(raw, configPath) {
     chatModelOverrides,
     allowedChatIds: [...new Set(allowedChatIds)],
     progressCardsForAllGroups: raw.progressCardsForAllGroups !== false,
+    sessionCardsEnabled: raw.sessionCardsEnabled !== false,
     progressCardChatIds: [...new Set(progressCardChatIds)],
     commandSenderIds: [...new Set(commandSenderIds)],
     allowedSenderIds: [...new Set(allowedSenderIds)],
@@ -419,6 +423,7 @@ export function gatewayEnvironment(config, fingerprint, configPath = "") {
     LARK_CHAT_MODEL_OVERRIDES: JSON.stringify(config.chatModelOverrides),
     LARK_ALLOWED_CHAT_IDS: config.allowedChatIds.join(","),
     LARK_PROGRESS_CARDS_FOR_ALL_GROUPS: config.progressCardsForAllGroups === false ? "0" : "1",
+    LARK_SESSION_CARDS_ENABLED: config.sessionCardsEnabled === false ? "0" : "1",
     LARK_PROGRESS_CARD_CHAT_IDS: (config.progressCardChatIds ?? []).join(","),
     LARK_ALLOWED_SENDER_IDS: config.allowedSenderIds.join(","),
     LARK_ANY_SENDER_CHAT_IDS: config.anySenderChatIds.join(","),

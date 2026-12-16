@@ -17,7 +17,7 @@ const line = (content, style) => ({ tag: "div", text: { ...plain(content), ...st
 const caption = (content) => line(content, { text_size: "notation", text_color: "grey" });
 const clock = (value) => typeof value === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value) ? value : "";
 
-// Never interpret messages, questions or option labels as Markdown or card markup.
+// Bound untrusted text before rendering it in a card.
 function text(value, limit, singleLine = false) {
   if (typeof value !== "string") return "";
   const clean = value.slice(0, limit * 2 + 2)
@@ -46,8 +46,10 @@ function columns(left, right, width) {
 
 // Sharing URLs come from local-diff, never from chat text. Only literal LAN addresses
 // are verifiable here. Keep the pinned snapshot query intact on every platform.
-function titleRow(title, diffUrl) {
-  const heading = line(title);
+function titleRow(title, diffUrl, participants) {
+  const labels = (Array.isArray(participants) ? participants.slice(0, 12) : []).map(person =>
+    [text(person?.role, 24, true), text(person?.name, 48, true)].filter(Boolean).join(" "));
+  const heading = line([title, ...new Set(labels)].filter(Boolean).join("　"));
   if (typeof diffUrl !== "string" || diffUrl.length > 2048 || /[\s\\]/.test(diffUrl)) return heading;
   let url;
   try { url = new URL(diffUrl); } catch { return heading; }
@@ -99,6 +101,55 @@ function authorLine({ author, senderId, time }, peers) {
   };
 }
 
+// Only emit our own emphasis and inline code. Keep links, fences and markup literal.
+const inline = /(?<!`)`([^`\n]+)`(?!`)|\*\*([^*\n]+)\*\*/gu;
+function literal(value) {
+  return value.replace(/[&<>`*~_\[\]\\|!#@]/gu, c => "&#" + c.codePointAt(0) + ";");
+}
+
+function chatLine(body, author = "") {
+  const plainLine = () => line(author ? author + "　" + body : body);
+  if (/[<>]|```|https?:\/\/|\]\(/iu.test(body)) return plainLine();
+  let content = author ? "<font color='grey'>" + literal(author) + "</font>　" : "";
+  let start = 0;
+  for (const match of body.matchAll(inline)) {
+    content += literal(body.slice(start, match.index));
+    content += match[1] ? "`" + match[1].replaceAll("&", "&amp;") + "`" : "**" + literal(match[2]) + "**";
+    start = match.index + match[0].length;
+  }
+  content += literal(body.slice(start));
+  return Buffer.byteLength(content) > 6000 ? plainLine() : { tag: "markdown", content };
+}
+
+function fold(title, elements) {
+  return {
+    tag: "collapsible_panel", expanded: false, vertical_spacing: "2px",
+    header: {
+      title: plain(title), width: "fill", vertical_align: "center",
+      icon: { tag: "standard_icon", token: "down-small-ccm_outlined", color: "grey" },
+      icon_position: "right", icon_expanded_angle: 180,
+    },
+    elements,
+  };
+}
+
+function splitReply(body) {
+  const prefix = Array.from(body).slice(0, 120).join("");
+  if (prefix === body && body.split("\n").length <= 3) return [body];
+  let end = prefix.indexOf("\n");
+  if (end < 0) {
+    const stop = prefix.lastIndexOf("。");
+    end = stop >= 60 ? stop + 1 : prefix.length;
+  }
+  for (const match of body.matchAll(inline)) {
+    if (match.index < end && end < match.index + match[0].length) {
+      end = match.index || match[0].length;
+      break;
+    }
+  }
+  return [body.slice(0, end), body.slice(end).replace(/^\n/, "")];
+}
+
 function discussion(messages, limit, completed) {
   const recent = [];
   if (Array.isArray(messages)) {
@@ -108,35 +159,24 @@ function discussion(messages, limit, completed) {
       const finalAnswer = completed && i === messages.length - 1 && !entry?.senderId && entry?.author === "Codex";
       const body = text(entry?.text, finalAnswer ? 6000 : recent.length < 3 ? limit : Math.min(limit, 300));
       if (!body) continue;
+      const compact = body.includes("```") ? body : body.replace(/\n[ \t]*\n(?:[ \t]*\n)*/g, "\n");
       const senderId = typeof entry.senderId === "string" && /^ou_[a-zA-Z0-9_-]{1,64}$/.test(entry.senderId)
         ? entry.senderId : "";
-      recent.unshift({ author: text(entry.author, 72, true), senderId, time: clock(entry.time), body });
+      recent.unshift({ author: text(entry.author, 72, true), senderId, time: clock(entry.time), body: compact });
     }
   }
   if (!recent.length) return [];
   function row(message, body = message.body) {
     const author = authorLine(message, recent);
-    // Keep resolved person chips separate from untrusted plain text.
-    return author.tag === "markdown" ? [author, line(body)] : [line(author.text.content + "　" + body)];
+    return author.tag === "markdown" ? [author, chatLine(body)] : [chatLine(body, author.text.content)];
   }
   const latest = recent.at(-1);
-  const preview = text(latest.body, 120, true);
+  const [preview, rest] = splitReply(latest.body);
   const elements = row(latest, preview);
-  const older = recent.slice(0, -1);
-  const labels = older.length ? ["更早的 " + older.length + " 条消息"] : [];
-  if (preview !== latest.body) {
-    labels.push("最新消息全文");
-    older.push(latest);
-  }
-  if (older.length) elements.unshift({
-    tag: "collapsible_panel", expanded: false, vertical_spacing: "4px",
-    header: {
-      title: plain(labels.join(" · ")), width: "fill", vertical_align: "center",
-      icon: { tag: "standard_icon", token: "down-small-ccm_outlined", color: "grey" },
-      icon_position: "right", icon_expanded_angle: 180,
-    },
-    elements: older.flatMap(message => row(message)),
-  });
+  if (rest) elements.push(fold("继续阅读", [chatLine(rest)]));
+  // Reverse only the display copy. Delivery, deduplication and sender labels use journal order.
+  const older = recent.slice(0, -1).reverse();
+  if (older.length) elements.push(fold("更早的 " + older.length + " 条消息", older.flatMap(message => row(message))));
   return elements;
 }
 
@@ -180,7 +220,7 @@ export function buildSessionCard(view) {
   const id = key(view.key);
   const title = text(view.title, 72, true) || "Codex 会话";
   const summary = text(view.summary, 240);
-  const top = [titleRow(title, view.diffUrl), statusRow(view)];
+  const top = [titleRow(title, view.diffUrl, view.participants), statusRow(view)];
   if (view.status === "running" && !view.question) {
     const step = text(view.currentStep, 72, true);
     const note = text(view.progressNote, 180, true);

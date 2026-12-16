@@ -98,13 +98,28 @@ test("a reply during the final card write queues a new turn instead of steering 
   assert.deepEqual(f.steers, []);
 });
 
+test("optional role labels share the title and remain literal across patches", async () => {
+  const f = fixture();
+  const run = await f.start(route, [source], {}, {
+    title: "Example", participants: [{ role: "QA", name: "Lee", private: "omit-me" }],
+  });
+  await run.finish("completed", "done");
+  for (const { card } of f.calls) {
+    assert.equal(card.body.elements[0].text.content, "Example　QA Lee");
+    assert.doesNotMatch(JSON.stringify(card), /omit-me/);
+  }
+});
+
 test("a long chat answer stays complete on the same card without a text reply", async () => {
   const f = fixture();
   const run = await f.start();
   const answer = "结果".repeat(2600) + "结尾";
   assert.deepEqual(await run.deliver(answer, () => assert.fail("duplicate")), ["om_card1"]);
   assert.equal(f.calls.at(-1).messageId, "om_card1");
-  assert.ok(f.text().includes(answer));
+  const blocks = f.calls.at(-1).card.body.elements;
+  const more = blocks.findIndex(el => el.header?.title.content === "继续阅读");
+  assert.ok(more > 0);
+  assert.equal(blocks[more - 1].content.split("</font>　")[1] + blocks[more].elements[0].text.content, answer);
 });
 
 test("failed and oversized card deliveries fall back once and recovery shows only a notice", async () => {
@@ -156,7 +171,7 @@ test("one card shows both speakers, updates in place, and isolates audiences and
   const run = await f.start(other, [source, other]);
   const id = "om_card1";
   assert.ok(f.has(route) && f.owns(id));
-  assert.match(f.text(), /小王.*看一下入口.*小李.*顺便看列表/);
+  assert.match(f.text(), /小李.*顺便看列表.*小王.*看一下入口/);
   assert.match(f.text(), /Codex Session ID.*thread-one/);
   assert.equal(f.button("停止任务"), undefined);
   assert.equal(await run.onUserInput(question, new AbortController().signal), null);
@@ -172,7 +187,7 @@ test("one card shows both speakers, updates in place, and isolates audiences and
   assert.match(f.text(), /本轮已完成.*修好了/);
   assert.equal(f.button("停止任务"), undefined);
   const another = await f.start(other, [{ ...other, content: "继续" }], { turnId: "turn-two" });
-  assert.match(f.text(), /修好了.*小李.*继续/);
+  assert.match(f.text(), /小李.*继续.*修好了/);
   assert.equal(await f.handleAction(f.click(typed(f.button("回复"), "不是当前发起人"))), false);
   assert.ok(f.calls.slice(1).every(call => call.messageId === id));
   await another.finish("completed");
@@ -192,7 +207,7 @@ test("direct chat replies with a native thread ID still update the original card
   const follow = { ...dm, native_thread_id: "omt_followup" };
   await (await f.start(follow, [{ ...source, ...follow, content: "继续" }])).finish("completed");
   assert.equal(Object.keys(f.records).length, 1);
-  assert.match(f.text(), /第一轮.*继续/);
+  assert.match(f.text(), /继续.*第一轮/);
 });
 
 test("a running reply steers once, a terminal reply resumes the same session even after restart", async () => {
@@ -233,7 +248,7 @@ test("late steer acknowledgement is recorded before the final response, failed s
   acknowledge(true);
   assert.equal(await click, true);
   await finished;
-  assert.match(f.text(), /收到.*已回复/);
+  assert.match(f.text(), /已回复.*收到/);
   assert.doesNotMatch(f.text(), /拒绝/);
   assert.deepEqual(f.resumed, []);
 });

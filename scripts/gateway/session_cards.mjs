@@ -111,7 +111,10 @@ export function createSessionCards({ records, save, send, allowed, resume, enque
         r = lookup(bound) || { key: makeKey(), startedAt: now(), messages: [], seen: [] };
         Object.assign(r, { route: bound, status: "running", time: clock(now()),
           title: extras.title || route.codex_thread_title || "Codex 会话",
-          summary: extras.summary, diffUrl: extras.diffUrl });
+          summary: extras.summary, diffUrl: extras.diffUrl,
+          participants: Array.isArray(extras.participants) ? extras.participants.slice(0, 12).map(person => ({
+            role: preview(person?.role, 24), name: preview(person?.name, 48),
+          })) : r.participants });
         for (const e of events) {
           const timestamp = Number(e.message?.create_time || e.create_time);
           append(r, e.content, e.sender_id, e.sender_name, timestamp > 0 && timestamp <= now() ? timestamp : now());

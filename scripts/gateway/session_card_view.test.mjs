@@ -40,8 +40,9 @@ test("full-width layout keeps the latest attributed message visible, older ones 
   assert.match(folded.header.title.content, /7 条/);
   for (const [i, message] of example.messages.entries()) {
     const fields = i < 7 ? folded.elements : card.body.elements;
-    const expected = [message.author, message.time, message.text].join("　");
-    assert.ok(fields.some(el => el.text?.content === expected));
+    const expected = "<font color='grey'>" + message.author + "　" + message.time + "</font>　" + message.text;
+    assert.ok(fields.some(el => el.content === expected));
+    if (i < 7) assert.equal(folded.elements[6 - i].content, expected);
   }
   const [reply] = card.body.elements.filter((el) => el.tag === "form");
   assert.equal(reply.name, "discussion_" + key);
@@ -63,8 +64,23 @@ test("a long final answer remains intact behind a single-line preview", () => {
   const card = buildSessionCard({ key, status: "completed", messages: [{ author: "Codex", text: answer }] });
   const panel = card.body.elements.find(el => el.tag === "collapsible_panel");
   assert.equal(panel.expanded, false);
-  assert.ok(panel.elements[0].text.content.endsWith(answer));
-  assert.ok(card.body.elements.some(el => el.text?.content.startsWith("Codex　Summary ") && el.text.content.endsWith("…")));
+  const preview = card.body.elements[card.body.elements.indexOf(panel) - 1];
+  assert.equal(preview.content, "<font color='grey'>Codex</font>　Summary");
+  assert.equal(panel.header.title.content, "继续阅读");
+  assert.equal(panel.elements[0].content, answer.slice(8));
+});
+
+test("newest first, compact prose and inline code preserve the journal and same-minute ordering", () => {
+  const messages = ["first", "second", "**结果**\n\n    `a_b()`\n\n" + "尾".repeat(130)]
+    .map(text => ({ author: "A", time: "12:34", text }));
+  const card = buildSessionCard({ key, messages });
+  const [latest, rest, history] = card.body.elements.slice(2);
+  assert.ok(latest.content.endsWith("**结果**"));
+  assert.equal(rest.elements[0].content, "    `a_b()`\n" + "尾".repeat(130));
+  assert.ok(history.elements[0].content.endsWith("second"));
+  assert.ok(history.elements[1].content.endsWith("first"));
+  assert.equal(messages[0].text, "first");
+  assert.match(messages[2].text, /\n\n/);
 });
 
 test("all clients open the same pinned private LAN URL, unsafe or loopback hosts are omitted", () => {
@@ -139,11 +155,12 @@ test("only validated open IDs enter person markup, distinct senders with the sam
   const card = buildSessionCard({ key, title: injection, messages });
   const elements = children(card.body);
   const rich = elements.filter((el) => el.tag === "markdown");
-  assert.equal(rich.length, 1);
-  assert.match(rich[0].content, /<person id='ou_user333333' show_name=true show_avatar=false>/);
-  assert.match(rich[0].content, /333333　12:35/);
-  assert.doesNotMatch(rich[0].content, /<at/);
-  for (const suffix of ["111111", "222222"]) assert.ok(elements.some((el) => el.text?.content.startsWith("小叶　· " + suffix + "　")));
+  const people = rich.filter(el => el.content.includes("<person"));
+  assert.equal(people.length, 1);
+  for (const el of rich) assert.doesNotMatch(el.content, /<at|https:/);
+  assert.match(people[0].content, /<person id='ou_user333333' show_name=true show_avatar=false>/);
+  assert.match(people[0].content, /333333　12:35/);
+  for (const suffix of ["111111", "222222"]) assert.ok(rich.some(el => el.content.includes("小叶　· " + suffix + "</font>")));
   assert.equal(elements.filter(el => el.text?.tag === "plain_text").reduce((n, el) => n + el.text.content.split(injection).length - 1, 0), 4);
 });
 
@@ -152,7 +169,7 @@ test("same-name senders sharing an ID suffix stay distinct within a conversation
     senderId, author: "小叶", text: "请再核对一下。",
   }));
   const labels = children(buildSessionCard({ key, messages }).body)
-    .map((el) => el.text?.content).filter((label) => label?.startsWith("小叶"));
+    .map(el => el.content).filter(label => label?.includes("小叶"));
   assert.equal(labels.length, 3);
   assert.notEqual(labels[0], labels[1]);
   assert.equal(labels[0], labels[2]);

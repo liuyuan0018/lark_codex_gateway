@@ -4321,6 +4321,11 @@ async function consumeRelayOnce() {
   let received = 0;
   relayWorker = connectWorker(relayConfig, {
     cards:registeredCards,
+    getRoutes: () => {
+      if (relayConfig.registerChatRoutes !== true) return relayConfig.routes;
+      const extra = relayConfig.routes || {};
+      return {...extra, chats:[...config.chatRoutes.keys(), ...config.topicChatRoutes.keys(), ...(extra.chats ?? [])]};
+    },
     async receive(raw) {
       const stop = config.maxEvents && ++received >= config.maxEvents;
       await enqueueEventLine(JSON.stringify(raw));

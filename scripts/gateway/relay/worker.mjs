@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { WebSocket } from "ws";
 
 // One connection per worker. The caller owns reconnect/backoff and business deduplication.
-export function connectWorker({url, id, token, ca}, {cards, receive, status}) {
+export function connectWorker({url, id, token, ca, routes}, {cards, receive, status, getRoutes = () => routes}) {
   const address = new URL(url);
   if (address.pathname !== "/v1/events" || address.username || address.password ||
       !(address.protocol === "wss:" || (address.protocol === "ws:" && ["127.0.0.1","[::1]"].includes(address.hostname))) ||
@@ -14,14 +14,16 @@ export function connectWorker({url, id, token, ca}, {cards, receive, status}) {
     ...(ca ? {ca:readFileSync(ca)} : {}), rejectUnauthorized:true,
     handshakeTimeout:10000, maxPayload:1024 * 1024, perMessageDeflate:false,
   });
-  let lastPing = Date.now(), lastCards = null;
+  let lastPing = Date.now(), lastRegistration = null, awaitingRoutes = false;
   function register() {
     if (socket.readyState !== WebSocket.OPEN) return;
     try {
-      const frame = JSON.stringify({type:"register", cards:cards()});
-      if (frame === lastCards) return;
+      const requested = getRoutes();
+      const frame = JSON.stringify({type:"register", cards:cards(), routes:requested});
+      if (frame === lastRegistration) return;
       socket.send(frame);
-      lastCards = frame;
+      lastRegistration = frame;
+      awaitingRoutes = requested !== undefined;
     } catch { socket.terminate(); }
   }
   socket.on("open", register);
@@ -33,7 +35,11 @@ export function connectWorker({url, id, token, ca}, {cards, receive, status}) {
   socket.on("message", async bytes => {
     try {
       const frame = JSON.parse(bytes);
-      if (frame.type === "status") return status(frame.online === true);
+      if (frame.type === "status") {
+        if (awaitingRoutes && !frame.routesAccepted) throw Error("Master does not support route registration");
+        awaitingRoutes = false;
+        return status(frame.online === true);
+      }
       if (frame.type !== "event") throw Error("Unknown relay frame");
       await receive(frame.raw, frame.key);
       if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({type:"ack", key:frame.key}));

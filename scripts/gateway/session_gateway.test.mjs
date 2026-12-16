@@ -26,13 +26,16 @@ function api() {
   fs.appendFileSync("cards", JSON.stringify({method:process.argv[2], card:JSON.parse(body.content)})+"\n");
   console.log(JSON.stringify({data:{message_id:"om_bound"}}));
 }
-function event() {
+async function event() {
   const fs = require("node:fs");
   // A real subscription outlives the last click. Only the gateway should close it.
   process.stdin.resume();
   fs.appendFileSync("subscriptions", "start\n");
-  const emit = x => console.log(JSON.stringify(x));
   console.error("Connected. Waiting for events");
+  while (process.env.FIXTURE_WAIT_FOR_WORKER && !fs.existsSync("master/relay-state.json")) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const emit = x => console.log(JSON.stringify(x));
   emit({header:{event_type:"im.message.receive_v1",event_id:"e1"},event:{
     sender:{sender_id:{open_id:"ou_alice"},sender_type:"user",name:"小王"},
     message:{chat_id:"oc_card",chat_type:process.env.FIXTURE_CHAT_TYPE,message_type:"text",message_id:"om_abc",
@@ -135,12 +138,12 @@ async function exerciseSession(t, chatType, relay = false) {
     const masterFile = path.join(dir, "master.json");
     const workerFile = path.join(dir, "worker.json");
     await writeFile(masterFile, JSON.stringify({mode:"master", port:relayPort, workers:[
-      {id:"test",token,cardsIn:["oc_card"],chats:["oc_card"]},
+      {id:"test",token,cardsIn:["oc_card"],allowRoutesIn:["oc_card"]},
     ]}));
-    await writeFile(workerFile, JSON.stringify({mode:"worker",id:"test",token,
+    await writeFile(workerFile, JSON.stringify({mode:"worker",id:"test",token,registerChatRoutes:true,
       url:"ws://127.0.0.1:" + relayPort + "/v1/events"}));
     master = promisify(execFile)(process.execPath,[entry], {cwd:dir,windowsHide:true,timeout:20000,
-      env:{...env,GATEWAY_RELAY_FILE:masterFile,GATEWAY_DASHBOARD_PORT:String(await allocate()),
+      env:{...env,FIXTURE_WAIT_FOR_WORKER:"1",GATEWAY_RELAY_FILE:masterFile,GATEWAY_DASHBOARD_PORT:String(await allocate()),
         GATEWAY_STATE_DIR:path.join(dir,"master"),GATEWAY_MAX_EVENTS:"0",GATEWAY_RUN_TIMEOUT_MS:"7000"}});
     env.GATEWAY_RELAY_FILE = workerFile;
     env.LARK_RECONNECT_DELAY_MS = "300";

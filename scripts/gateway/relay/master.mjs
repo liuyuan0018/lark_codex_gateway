@@ -12,6 +12,33 @@ const maxFrame = 1024 * 1024;
 const check = (ok, why) => { if (!ok) throw Error(why); };
 const id = (v, prefix) => typeof v === "string" && v.startsWith(prefix) && /^[\w-]{4,256}$/.test(v);
 
+function routeKeys(spec) {
+  const keys = new Set();
+  for (const field of ["chats","threads","commands"]) {
+    check(spec[field] === undefined || Array.isArray(spec[field]), "Expected route list");
+  }
+  for (const chat of spec.chats ?? []) {
+    check(id(chat, "oc_"), "Invalid chat route");
+    keys.add(chat);
+  }
+  for (const {chatId, threadId} of spec.threads ?? []) {
+    check(id(chatId, "oc_") && (id(threadId, "omt_") || id(threadId, "om_")), "Invalid topic route");
+    keys.add(chatId + ":" + threadId);
+  }
+  for (const {chatId, command} of spec.commands ?? []) {
+    check(id(chatId, "oc_") && typeof command === "string" && /^\/[\w-]{1,48}$/.test(command), "Invalid command route");
+    keys.add(chatId + ":" + command);
+  }
+  return [...keys];
+}
+
+function scope(value) {
+  if (value === "*") return () => true;
+  check(Array.isArray(value) && value.every(c => id(c, "oc_")), "Invalid worker scope");
+  const chats = new Set(value);
+  return chat => chats.has(chat);
+}
+
 function rules(workers) {
   const peers = new Map(), routes = new Map(), keys = new Set();
   function assign(route, name) {
@@ -22,21 +49,9 @@ function rules(workers) {
     check(typeof w.id === "string" && /^[\w-]{1,64}$/.test(w.id) && !peers.has(w.id), "Invalid worker ID");
     check(typeof w.token === "string" && /^[\w-]{32,128}$/.test(w.token) && !keys.has(w.token), "Invalid or reused worker token");
     keys.add(w.token);
-    const cards = new Set(w.cardsIn ?? []);
-    for (const chat of cards) check(id(chat, "oc_"), "Invalid card scope");
-    for (const chat of w.chats ?? []) {
-      check(id(chat, "oc_"), "Invalid chat route");
-      assign(chat, w.id);
-    }
-    for (const {chatId, threadId} of w.threads ?? []) {
-      check(id(chatId, "oc_") && (id(threadId, "omt_") || id(threadId, "om_")), "Invalid topic route");
-      assign(chatId + ":" + threadId, w.id);
-    }
-    for (const {chatId, command} of w.commands ?? []) {
-      check(id(chatId, "oc_") && /^\/[\w-]{1,48}$/.test(command), "Invalid command route");
-      assign(chatId + ":" + command, w.id);
-    }
-    peers.set(w.id, { cards, key: Buffer.from(w.token) });
+    for (const route of routeKeys(w)) assign(route, w.id);
+    peers.set(w.id, { allowsCard:scope(w.cardsIn ?? []), allowsRoute:scope(w.allowRoutesIn ?? []),
+      key: Buffer.from(w.token) });
   }
   return { peers, routes };
 }
@@ -68,11 +83,16 @@ export async function startMaster(options, stateDir, ownsLocal = () => false, wa
   const {host = "127.0.0.1", port = 47932, tls, workers} = options;
   check(Number.isInteger(port) && port >= 0 && port <= 65535, "Invalid relay port");
   check(host === "127.0.0.1" || host === "::1" || tls, "Remote workers require TLS");
-  const {peers, routes} = rules(workers);
-  const cardChats = new Set(workers.flatMap(w => w.cardsIn ?? []));
+  const {peers, routes:fixed} = rules(workers);
+  const cardChat = chat => id(chat,"oc_") && [...peers.values()].some(peer => peer.allowsCard(chat));
   mkdirSync(stateDir, {recursive: true, mode: 0o700});
   const file = join(stateDir, "relay-state.json");
   let data = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {cards: {}, pending: [], seen: []};
+  // Keep offline owners across restarts, subject to the current master's grants.
+  const routes = new Map(fixed);
+  data.claims = (data.claims || []).filter(([route, name]) =>
+    !fixed.has(route) && peers.get(name)?.allowsRoute(route.split(":")[0]));
+  for (const [route, name] of data.claims) routes.set(route, name);
   const live = new Map();
   let online = false;
   function commit(next) {
@@ -93,7 +113,7 @@ export async function startMaster(options, stateDir, ownsLocal = () => false, wa
   }
   function authorized(job) {
     if (!peers.has(job.worker) || job.expires <= Date.now()) return false;
-    if (job.card) return peers.get(job.worker).cards.has(job.raw.event.context.open_chat_id) &&
+    if (job.card) return peers.get(job.worker).allowsCard(job.raw.event.context.open_chat_id) &&
       owner(job.raw) === job.worker;
     return owner(job.raw) === job.worker;
   }
@@ -112,7 +132,7 @@ export async function startMaster(options, stateDir, ownsLocal = () => false, wa
     const card = raw.header?.event_type === CARD;
     // The first click may beat the send receipt and worker registration.
     const ctx = raw.event?.context;
-    if (!worker && !(card && cardChats.has(ctx?.open_chat_id) && id(ctx?.open_message_id, "om_") &&
+    if (!worker && !(card && cardChat(ctx?.open_chat_id) && id(ctx?.open_message_id, "om_") &&
         !data.cards[ctx.open_message_id] && !ownsLocal(ctx.open_message_id))) return false;
     const eventId = raw.header?.event_id || raw.event_id || raw.event?.message?.message_id;
     check(typeof eventId === "string" && eventId.length <= 256, "Missing relay event ID");
@@ -149,14 +169,27 @@ export async function startMaster(options, stateDir, ownsLocal = () => false, wa
           const frame = JSON.parse(bytes);
           if (frame.type === "register") {
             check(Array.isArray(frame.cards) && frame.cards.length <= 5000, "Invalid card registration");
+            let claims = data.claims;
+            if (frame.routes !== undefined) {
+              check(frame.routes && typeof frame.routes === "object" && !Array.isArray(frame.routes) &&
+                Object.keys(frame.routes).every(k => ["chats","threads","commands"].includes(k)), "Invalid route spec");
+              claims = claims.filter(([, worker]) => worker !== name);
+              const requested = routeKeys(frame.routes);
+              check(requested.length <= 5000, "Too many routes");
+              for (const key of requested) {
+                check(peer.allowsRoute(key.split(":")[0]), "Route out of scope");
+                check(!routes.has(key) || routes.get(key) === name, "Route already owned");
+                if (!fixed.has(key)) claims.push([key, name]);
+              }
+            }
             const cards = {...data.cards};
             for (const {chatId, messageId} of frame.cards) {
-              check(peer.cards.has(chatId) && id(messageId, "om_") && !ownsLocal(messageId), "Card out of scope");
+              check(id(chatId, "oc_") && peer.allowsCard(chatId) && id(messageId, "om_") && !ownsLocal(messageId), "Card out of scope");
               const old = cards[messageId];
               check(!old || (old.worker === name && old.chat === chatId), "Card already bound");
               cards[messageId] = {worker:name, chat:chatId};
             }
-            if (Object.keys(cards).length !== Object.keys(data.cards).length) {
+            if (claims !== data.claims || Object.keys(cards).length !== Object.keys(data.cards).length) {
               const pending = data.pending.map(job => {
                 if (job.worker || !job.card || job.expires <= Date.now()) return job;
                 const ctx = job.raw.event.context;
@@ -164,10 +197,13 @@ export async function startMaster(options, stateDir, ownsLocal = () => false, wa
                 return binding?.worker === name && binding.chat === ctx.open_chat_id
                   ? {...job, worker:name, expires:Date.now()+maxAge} : job;
               });
-              commit({...data,cards,pending});
+              commit({...data,cards,pending,claims});
+              routes.clear();
+              for (const [key, value] of fixed) routes.set(key, value);
+              for (const [key, value] of claims) routes.set(key, value);
             }
             ws.registered = true;
-            ws.send(JSON.stringify({type:"status", online}));
+            ws.send(JSON.stringify({type:"status", online, routesAccepted:true}));
           } else if (frame.type === "ack" && ws.sent.has(frame.key)) {
             commit({...data, pending:data.pending.filter(e => e.key !== frame.key),
               seen:[...data.seen.slice(-4095), frame.key]});
@@ -197,11 +233,11 @@ export async function startMaster(options, stateDir, ownsLocal = () => false, wa
   }, 15000);
   return {
     port:server.address().port, route,
-    status: () => ({online, workers:live.size, pending:data.pending.length}),
+    status: () => ({online, workers:live.size, pending:data.pending.length, routes:routes.size}),
     connected(value) {
       online = value;
       for (const [name, ws] of live) {
-        if (ws.registered) ws.send(JSON.stringify({type:"status",online}));
+        if (ws.registered) ws.send(JSON.stringify({type:"status",online,routesAccepted:true}));
         drain(name);
       }
     },

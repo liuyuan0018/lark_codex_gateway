@@ -7,8 +7,9 @@ import {setTimeout as wait} from "node:timers/promises";
 import {startMaster} from "./master.mjs";
 import {connectWorker} from "./worker.mjs";
 
-const worker = {id:"one", token:"a".repeat(40), cardsIn:["oc_shared"], chats:["oc_one"]};
-const other = {id:"two", token:"b".repeat(40), cardsIn:["oc_shared"],
+const worker = {id:"one", token:"a".repeat(40), cardsIn:["oc_shared"], chats:["oc_one"],
+  allowRoutesIn:["oc_new","oc_shared"]};
+const other = {id:"two", token:"b".repeat(40), cardsIn:["oc_shared"], allowRoutesIn:"*",
   threads:[{chatId:"oc_one",threadId:"omt_two"}],commands:[{chatId:"oc_one",command:"/two"}]};
 const binding = {chatId:"oc_shared",messageId:"om_card"};
 const card = (event_id, open_message_id = "om_card", open_chat_id = "oc_shared") => ({
@@ -76,6 +77,39 @@ test("one owner per event, scoped cards, topic > command > chat, remaining event
   assert.ok(!JSON.stringify(a).includes("do-not-forward"));
   m.connected(false);
   await until(()=>states.at(-1)===false);
+});
+
+test("worker registers, replaces and releases routes without master changes", {timeout:5000}, async t => {
+  const f=await fixture(t);
+  const m=await f.start();
+  const routes={chats:["oc_new"],threads:[{chatId:"oc_shared",threadId:"omt_bound"}],
+    commands:[{chatId:"oc_shared",command:"/test"}]};
+  const ids=[], statuses=[];
+  const c=f.connect({...worker,routes},[],raw=>ids.push(raw.header.event_id),v=>statuses.push(v));
+  await until(()=>statuses[0]);
+  assert.equal(m.route(message("a","oc_new","hello")),true);
+  assert.equal(m.route(message("b","oc_shared","/test do")),true);
+  assert.equal(m.route(message("c","oc_shared","hi","omt_bound")),true);
+  assert.equal(m.route(message("local","oc_shared","hi")),false);
+  await until(()=>m.status().pending===0);
+  assert.deepEqual(ids,["a","b","c"]);
+  await f.connect({...other,routes:{chats:["oc_new"]}},[],()=>{}).done;
+  await until(()=>m.status().workers===1);
+  await f.connect({...other,routes:{chats:["oc_one"]}},[],()=>{}).done;
+  routes.chats=[];
+  c.register();
+  await until(()=>statuses.length===2);
+  assert.equal(m.route(message("released","oc_new","hi")),false);
+  c.close();
+  await c.done;
+  const next=await f.start();
+  assert.equal(next.route(message("offline","oc_shared","/test")),true);
+  await f.connect({...worker,routes:{chats:["oc_forbidden"]}},[],()=>{}).done;
+  await until(()=>next.status().workers===0);
+  assert.equal(next.route(message("denied","oc_forbidden","hi")),false);
+  f.connect({...worker,routes},[],raw=>ids.push(raw.header.event_id));
+  await until(()=>next.status().pending===0);
+  assert.deepEqual(ids,["a","b","c","offline"]);
 });
 
 test("disconnect before ACK, offline enqueue, master restart, replay in order and dedup", async t => {

@@ -43,6 +43,31 @@
 
 跨机器连接必须用 TLS。在主网关设置指定内网地址的 `host` 和 `"tls":{"cert":"/path/cert.pem","key":"/path/key.pem"}`。子网关改用证书对应域名的 `wss://host:47932/v1/events`，私有 CA 用 `"ca":"/path/ca.pem"`。仅允许信任的工作机访问端口。
 
+## 由子网关登记业务路由
+
+主网关只需为每个可信 worker 配置一次身份与授权范围。下例允许子网关在两个群中登记业务路由，主网关不必逐条维护话题和指令。
+
+```json
+{"id":"review","token":"<review-token>","allowRoutesIn":["oc_example","oc_review"],"cardsIn":["oc_example","oc_review"]}
+```
+
+在子网关的私有 worker 文件中添加以下字段。启用 `registerChatRoutes` 会把该实例已有的 `chatRoutes` 和 `topicChatRoutes` 的整个聊天登记给主网关。在共用群中只接特定话题或命令时，保留默认关闭，并使用 `routes` 明确选择。
+
+```json
+{
+  "registerChatRoutes": false,
+  "routes": {
+    "chats": ["oc_review"],
+    "threads": [{"chatId":"oc_example","threadId":"omt_example"}],
+    "commands": [{"chatId":"oc_example","command":"/review"}]
+  }
+}
+```
+
+改完只需重启对应子网关。SDK 可提供 `getRoutes()` 并调用 `register()` 即时更新。每次发送完整的路由清单，`"routes":{}` 释放动态消息路由，省略 routes 且未启用自动登记则保留原登记。断线和重启保留归属，旧队列不会转投新实例。子网关首次成功注册前，未绑定的普通消息仍走主网关默认处理。主网关静态规则优先。重复占用或越权会拒绝本次整组变更并断开该连接，已有归属不变。卡片绑定独立保留。
+
+`allowRoutesIn` 和 `cardsIn` 分别控制消息和卡片，默认均为空。只有完全信任该子网关接管任意聊天时才将对应字段设为字符串 `"*"`。仅处理卡片的服务只需 cardsIn。
+
 ## 路由与交付
 
 - 主网关自己的卡片优先本地处理。其余卡片按已注册的消息 ID 和聊天 ID 交付，不使用聊天默认路由。每个子网关只登记自身卡片。只允许受信服务注册指定聊天内的卡片，同一张卡一旦登记不能被其他子网关认领。子网关仍负责检查绑定、操作者、授权与过期表单。
@@ -71,5 +96,7 @@ Node 服务可调用 `worker.mjs` 的 `connectWorker(config, {cards, receive, st
 ## English quick reference
 
 Run `npm ci --prefix scripts/gateway/relay --ignore-scripts`. Point each gateway's private `relayFile` at one of the examples above and disable `pollUserMessages`. Use one random token per trusted worker, a distinct state directory per instance, and WSS with a verified certificate outside loopback. Stop existing subscriptions before starting the master. Workers open outbound connections and retain their own sender and session policies.
+
+Grant a worker `allowRoutesIn` for messages and `cardsIn` for cards. Each accepts a list of chat IDs or an explicit `"*"` for a fully trusted worker. Workers can register their own `routes` with chats, threads and commands. Set `registerChatRoutes` to true to claim all chats from the worker's existing chatRoutes and topicChatRoutes. Send an empty routes object to release dynamic message routes. Disconnects retain ownership. Conflicting claims are rejected atomically.
 
 Card IDs are pinned to a worker within its allowed chats. Messages use topic, scoped command, then chat rules. Unmatched messages and document comments stay local. The master keeps unacknowledged events for up to 24 hours, up to 2000 events below 64 KiB each. Protect the state directory because the queue contains message text. Handlers must tolerate duplicate delivery. Events missed by the upstream subscription cannot be recovered by this queue.

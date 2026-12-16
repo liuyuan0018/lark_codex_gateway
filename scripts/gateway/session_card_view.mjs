@@ -101,20 +101,27 @@ function authorLine({ author, senderId, time }, peers) {
   };
 }
 
-// Only emit our own emphasis and inline code. Keep links, fences and markup literal.
-const inline = /(?<!`)`([^`\n]+)`(?!`)|\*\*([^*\n]+)\*\*/gu;
+// Use the same tokens for preview boundaries and rendering.
+const inline = /(?<!`)`([^`\n]+)`(?!`)|\*\*([^*\n]+)\*\*|(?<!!)\[([^\[\]\n`]+)\]\((https?:\/\/[^\s()<>\\"'`]+)\)/giu;
 function literal(value) {
   return value.replace(/[&<>`*~_\[\]\\|!#@]/gu, c => "&#" + c.codePointAt(0) + ";");
 }
 
-function chatLine(body, author = "") {
+function chatLine(body, author = "", allowLinks = false) {
   const plainLine = () => line(author ? author + "　" + body : body);
-  if (/[<>]|```|https?:\/\/|\]\(/iu.test(body)) return plainLine();
+  if (/[<>]|```/u.test(body) || (!allowLinks && /https?:\/\/|\]\(/iu.test(body))) return plainLine();
   let content = author ? "<font color='grey'>" + literal(author) + "</font>　" : "";
   let start = 0;
   for (const match of body.matchAll(inline)) {
     content += literal(body.slice(start, match.index));
-    content += match[1] ? "`" + match[1].replaceAll("&", "&amp;") + "`" : "**" + literal(match[2]) + "**";
+    if (match[4]) {
+      let url;
+      try { url = new URL(match[4]); } catch { return plainLine(); }
+      if (url.username || url.password || !match[3].trim()) return plainLine();
+      content += "[" + literal(match[3]) + "](" + url.href + ")";
+    } else {
+      content += match[1] ? "`" + match[1].replaceAll("&", "&amp;") + "`" : "**" + literal(match[2]) + "**";
+    }
     start = match.index + match[0].length;
   }
   content += literal(body.slice(start));
@@ -156,24 +163,25 @@ function discussion(messages, limit, completed) {
     for (let i = messages.length - 1; i >= 0 && recent.length < 8; i--) {
       const entry = messages[i];
       // Shrink earlier discussion first. Never silently shorten the final answer.
-      const finalAnswer = completed && i === messages.length - 1 && !entry?.senderId && entry?.author === "Codex";
+      const allowLinks = !entry?.senderId && entry?.author === "Codex";
+      const finalAnswer = completed && i === messages.length - 1 && allowLinks;
       const body = text(entry?.text, finalAnswer ? 6000 : recent.length < 3 ? limit : Math.min(limit, 300));
       if (!body) continue;
       const compact = body.includes("```") ? body : body.replace(/\n[ \t]*\n(?:[ \t]*\n)*/g, "\n");
       const senderId = typeof entry.senderId === "string" && /^ou_[a-zA-Z0-9_-]{1,64}$/.test(entry.senderId)
         ? entry.senderId : "";
-      recent.unshift({ author: text(entry.author, 72, true), senderId, time: clock(entry.time), body: compact });
+      recent.unshift({ author: text(entry.author, 72, true), senderId, time: clock(entry.time), body: compact, allowLinks });
     }
   }
   if (!recent.length) return [];
   function row(message, body = message.body) {
     const author = authorLine(message, recent);
-    return author.tag === "markdown" ? [author, chatLine(body)] : [chatLine(body, author.text.content)];
+    return author.tag === "markdown" ? [author, chatLine(body)] : [chatLine(body, author.text.content, message.allowLinks)];
   }
   const latest = recent.at(-1);
   const [preview, rest] = splitReply(latest.body);
   const elements = row(latest, preview);
-  if (rest) elements.push(fold("继续阅读", [chatLine(rest)]));
+  if (rest) elements.push(fold("继续阅读", [chatLine(rest, "", latest.allowLinks)]));
   // Reverse only the display copy. Delivery, deduplication and sender labels use journal order.
   const older = recent.slice(0, -1).reverse();
   if (older.length) elements.push(fold("更早的 " + older.length + " 条消息", older.flatMap(message => row(message))));

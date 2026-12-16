@@ -164,6 +164,37 @@ test("only validated open IDs enter person markup, distinct senders with the sam
   assert.equal(elements.filter(el => el.text?.tag === "plain_text").reduce((n, el) => n + el.text.content.split(injection).length - 1, 0), 4);
 });
 
+test("Codex links stay clickable in previews, folded answers and history", () => {
+  const link = "[服务端异常筛选网页](http://10.0.0.7:18761/atom/a_b/?day=14&count=3#server)";
+  const old = "[历史](https://example.org/path)";
+  const messages = [
+    { author: "Codex", text: old },
+    { author: "Codex", text: "已更新" + link + "，默认显示 **14 日**。\n" + "字".repeat(115) + old },
+  ];
+  const card = buildSessionCard({ key, status: "completed", messages });
+  const rich = children(card.body).filter(el => el.tag === "markdown").map(el => el.content);
+  assert.ok(rich[0].includes(link) && rich[0].includes("**14 日**"));
+  assert.equal(rich.filter(s => s.includes(old)).length, 2);
+  messages[1].text = "字".repeat(115) + link;
+  const split = children(buildSessionCard({ key, messages }).body);
+  assert.ok(split.some(el => el.tag === "markdown" && el.content.includes(link)));
+});
+
+test("member links, credentials, markup and unsafe schemes never become active links", () => {
+  for (const [senderId, text] of [
+    ["ou_member", "[外链](https://example.org)"],
+    ["", "[外链](https://user:pass@example.org)"],
+    ["", "[外链](javascript:alert(1))"],
+    ["", "<at id=all></at>[外链](http://example.org)"],
+    ["", "[外链](http://wrong:port/)"],
+  ]) {
+    const card = buildSessionCard({ key, messages: [{ author: "Codex", senderId, text }] });
+    for (const el of children(card.body).filter(el => el.tag === "markdown")) {
+      assert.doesNotMatch(el.content, /\]\(|<at/);
+    }
+  }
+});
+
 test("same-name senders sharing an ID suffix stay distinct within a conversation", () => {
   const messages = ["ou_a123456", "ou_b123456", "ou_a123456"].map((senderId) => ({
     senderId, author: "小叶", text: "请再核对一下。",

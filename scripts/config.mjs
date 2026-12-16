@@ -99,6 +99,9 @@ function normalizeConfig(raw, configPath) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error(`网关配置必须是 JSON 对象：${configPath}`);
   }
+  if (raw.relayFile !== undefined && (typeof raw.relayFile !== "string" || !raw.relayFile.trim())) {
+    throw Error("relayFile must point to a private relay configuration file");
+  }
   const enableDocComments = raw.enableDocComments === true;
   const threadId = typeof raw.threadId === "string" ? raw.threadId.trim() : "";
   if (threadId && !THREAD_ID_PATTERN.test(threadId)) {
@@ -261,6 +264,7 @@ function normalizeConfig(raw, configPath) {
   }
   const config = {
     threadId,
+    ...(raw.relayFile !== undefined ? {relayFile: resolveConfigReference(raw.relayFile)} : {}),
     codexWorkdir: path.resolve(expandHome(codexWorkdirValue)),
     codexModel,
     codexFullAccess: raw.codexFullAccess === true,
@@ -398,6 +402,7 @@ export async function loadGatewayConfig(pluginRoot, resolvedConfigPath = "") {
 
 export function gatewayEnvironment(config, fingerprint, configPath = "") {
   return {
+    GATEWAY_RELAY_FILE: config.relayFile || "",
     CODEX_THREAD_ID: config.threadId,
     CODEX_WORKDIR: config.codexWorkdir,
     ...(config.codexCliCommand ? { CODEX_CLI_COMMAND: config.codexCliCommand } : {}),

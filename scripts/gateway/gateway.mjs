@@ -352,6 +352,8 @@ let stateWriteTail = Promise.resolve();
 let configWriteTail = Promise.resolve();
 let stateWriteSequence = 0;
 let larkConsumer = null;
+let relayConfig = { mode: "standalone" };
+let relayMaster, relayWorker;
 let larkConsumerProcessGroupId = null;
 let shuttingDown = false;
 const shutdownId = randomUUID();
@@ -445,6 +447,8 @@ function getRuntimeStatus() {
     processId: process.pid,
     shutdownId,
     subscriptionProcessId: larkConsumer?.pid || null,
+    relayMode: relayConfig.mode,
+    relay: relayMaster?.status(),
     progressCardsForAllGroups: config.progressCardsForAllGroups,
     sessionCardsEnabled: config.sessionCardsEnabled,
     sessionCardCount: Object.keys(state.sessionCards).length,
@@ -699,6 +703,7 @@ async function saveState() {
     const temporaryPath = `${statePath}.${process.pid}.${writeSequence}.tmp`;
     await fs.writeFile(temporaryPath, snapshot, "utf8");
     await fs.rename(temporaryPath, statePath);
+    relayWorker?.register();
   });
   stateWriteTail = writePromise.catch(() => {});
   await writePromise;
@@ -4299,6 +4304,43 @@ async function pollUserMessagesLoop() {
   runtimeStatus.pollingState = "stopped";
 }
 
+function registeredCards() {
+  const cards = [];
+  for (const [messageId, card] of Object.entries(state.sessionCards)) {
+    if (card?.route?.chat_id) cards.push({messageId, chatId:card.route.chat_id});
+  }
+  for (const [messageId, card] of Object.entries(state.progressCards)) {
+    if (card?.chatId) cards.push({messageId, chatId:card.chatId});
+  }
+  return cards;
+}
+
+async function consumeRelayOnce() {
+  const {connectWorker} = await import("./relay/worker.mjs");
+  if (shuttingDown) return;
+  let received = 0;
+  relayWorker = connectWorker(relayConfig, {
+    cards:registeredCards,
+    async receive(raw) {
+      const stop = config.maxEvents && ++received >= config.maxEvents;
+      await enqueueEventLine(JSON.stringify(raw));
+      if (stop) setImmediate(() => requestShutdown("event_limit"));
+    },
+    status(online) {
+      if (shuttingDown) return;
+      runtimeStatus.connectionState = online ? "connected" : "disconnected";
+      if (online && config.exitAfterReady) requestShutdown("ready_check");
+    },
+  });
+  const timer = setTimeout(() => {
+    if (runtimeStatus.connectionState !== "connected") relayWorker?.close();
+  }, config.readyTimeoutMs);
+  await relayWorker.done;
+  clearTimeout(timer);
+  relayWorker = null;
+  if (!shuttingDown) throw Error("Relay connection closed");
+}
+
 function consumeLarkEventsOnce() {
   return new Promise((resolve, reject) => {
     const consumeArgs = [
@@ -4335,7 +4377,15 @@ function consumeLarkEventsOnce() {
     });
 
     const acceptEventLine = (line) => {
-      enqueueEventLine(line);
+      if (relayMaster) {
+        try {
+          if (!relayMaster.route(JSON.parse(line))) enqueueEventLine(line);
+        } catch {
+          log("error", "子网关事件分发失败，未交给其他会话");
+        }
+      } else {
+        enqueueEventLine(line);
+      }
       receivedEventLines += 1;
       if (config.maxEvents > 0 && receivedEventLines >= config.maxEvents) {
         setImmediate(() => requestShutdown("event_limit"));
@@ -4349,6 +4399,7 @@ function consumeLarkEventsOnce() {
       }
       ready = true;
       runtimeStatus.connectionState = "connected";
+      relayMaster?.connected(true);
       observe({
         direction: "internal",
         kind: "system",
@@ -4457,6 +4508,7 @@ function requestShutdown(signal) {
     return;
   }
   shuttingDown = true;
+  relayWorker?.close();
   runtimeStatus.connectionState = "stopping";
   observe({
     direction: "internal",
@@ -4484,6 +4536,15 @@ process.on("SIGINT", () => requestShutdown("SIGINT"));
 process.on("SIGTERM", () => requestShutdown("SIGTERM"));
 
 async function main() {
+  if (process.env.GATEWAY_RELAY_FILE) {
+    const raw = await fs.readFile(process.env.GATEWAY_RELAY_FILE, "utf8");
+    try { relayConfig = JSON.parse(raw.replace(/^\uFEFF/, "")); } catch { throw Error("Invalid relay configuration"); }
+    if (!["master", "worker", "standalone"].includes(relayConfig?.mode)) throw Error("Invalid relay mode");
+    if (relayConfig.mode !== "standalone" && config.pollUserMessages) {
+      throw Error("Disable pollUserMessages when using the event relay");
+    }
+    if (relayConfig.mode === "master" && !config.eventTypes.includes(CARD_ACTION)) config.eventTypes.push(CARD_ACTION);
+  }
   await loadState();
   await initializePollCursors();
   observability = await createObservability({
@@ -4518,8 +4579,14 @@ async function main() {
     dashboardUrl,
   });
   await loadBotOpenId();
-  if (config.enableDocComments) {
+  if (config.enableDocComments && relayConfig.mode !== "worker") {
     await ensureDocCommentSubscription();
+  }
+  if (relayConfig.mode === "master") {
+    const {startMaster} = await import("./relay/master.mjs");
+    relayMaster = await startMaster(relayConfig, config.stateDir,
+      mid => Object.hasOwn(state.sessionCards, mid) || Object.hasOwn(state.progressCards, mid),
+      message => log("warn", message));
   }
   log("info", "飞书 Codex 网关启动", {
     threadId: config.threadId,
@@ -4550,8 +4617,10 @@ async function main() {
   try {
     while (!shuttingDown) {
       try {
-        await consumeLarkEventsOnce();
+        if (relayConfig.mode === "worker") await consumeRelayOnce();
+        else await consumeLarkEventsOnce();
       } catch (error) {
+        relayMaster?.connected(false);
         runtimeStatus.connectionState = "error";
         observe({
           direction: "internal",
@@ -4573,6 +4642,7 @@ async function main() {
     }
   } finally {
     clearInterval(shutdownWatcher);
+    relayMaster?.close();
     if (runTimer) {
       clearTimeout(runTimer);
     }
@@ -4606,6 +4676,7 @@ async function main() {
 }
 
 main().catch(async (error) => {
+  relayMaster?.close();
   runtimeStatus.connectionState = "error";
   observe({
     direction: "internal",

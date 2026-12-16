@@ -68,6 +68,10 @@ flowchart LR
     P --> D
 ```
 
+### Share one bot across services
+
+The default mode is standalone. To share a bot, set `relayFile` in each gateway's private config. One master owns the Feishu event subscription. Workers open outbound WebSocket connections and register card IDs. Each service still validates actors, sessions and actions and uses its own Feishu API access. See [relay configuration and delivery guarantees](scripts/gateway/relay/README.md).
+
 ## Routing rules
 
 | Route | Inbound identity | Requires `@Bot` | Codex task | Reply behavior |

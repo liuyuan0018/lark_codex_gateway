@@ -28,6 +28,9 @@ function api() {
 }
 function event() {
   const fs = require("node:fs");
+  // A real subscription outlives the last click. Only the gateway should close it.
+  process.stdin.resume();
+  fs.appendFileSync("subscriptions", "start\n");
   const emit = x => console.log(JSON.stringify(x));
   console.error("Connected. Waiting for events");
   emit({header:{event_type:"im.message.receive_v1",event_id:"e1"},event:{
@@ -82,7 +85,13 @@ for (const chatType of ["p2p", "group"]) {
   });
 }
 
-async function exerciseSession(t, chatType) {
+if (process.env.npm_lifecycle_event === "test:relay" || process.env.TEST_GATEWAY_RELAY === "1") {
+  test("one master subscription feeds the worker's question, steer and idle resume", async t => {
+    await exerciseSession(t, "group", true);
+  });
+}
+
+async function exerciseSession(t, chatType, relay = false) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "session-card-e2e-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const server = net.createServer();
@@ -113,10 +122,35 @@ async function exerciseSession(t, chatType) {
   for (const k of ["SystemRoot","PATH","TEMP","TMP","ComSpec","HOME","USERPROFILE"]) {
     if (process.env[k]) env[k] = process.env[k];
   }
-  const {stdout,stderr} = await promisify(execFile)(process.execPath,[entry],
-    { cwd:dir,env,timeout:20000,windowsHide:true });
+  let master;
+  if (relay) {
+    const allocate = async () => {
+      await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+      const value = server.address().port;
+      await new Promise(resolve => server.close(resolve));
+      return value;
+    };
+    const relayPort = await allocate();
+    const token = "fixture".repeat(6);
+    const masterFile = path.join(dir, "master.json");
+    const workerFile = path.join(dir, "worker.json");
+    await writeFile(masterFile, JSON.stringify({mode:"master", port:relayPort, workers:[
+      {id:"test",token,cardsIn:["oc_card"],chats:["oc_card"]},
+    ]}));
+    await writeFile(workerFile, JSON.stringify({mode:"worker",id:"test",token,
+      url:"ws://127.0.0.1:" + relayPort + "/v1/events"}));
+    master = promisify(execFile)(process.execPath,[entry], {cwd:dir,windowsHide:true,timeout:20000,
+      env:{...env,GATEWAY_RELAY_FILE:masterFile,GATEWAY_DASHBOARD_PORT:String(await allocate()),
+        GATEWAY_STATE_DIR:path.join(dir,"master"),GATEWAY_MAX_EVENTS:"0",GATEWAY_RUN_TIMEOUT_MS:"7000"}});
+    env.GATEWAY_RELAY_FILE = workerFile;
+    env.LARK_RECONNECT_DELAY_MS = "300";
+  }
+  const [{stdout,stderr}, upstream] = await Promise.all([promisify(execFile)(process.execPath,[entry],
+    { cwd:dir,env,timeout:20000,windowsHide:true }), master]);
+  if (relay) assert.doesNotMatch(upstream.stderr, /分发失败|处理飞书请求失败/);
   const lines = async file => (await readFile(path.join(dir,file),"utf8")).trim().split("\n").map(JSON.parse);
   assert.ok(!stderr.includes("失败"),stderr);
+  assert.equal(await readFile(path.join(dir,"subscriptions"),"utf8"), "start\n");
   const cards = await lines("cards");
   const calls = await lines("trace");
   assert.equal(cards.filter(c => c.method === "POST").length, 1);

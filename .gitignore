@@ -11,6 +11,8 @@ config.json
 *.pfx
 *.log
 state.json
+relay-state.json*
+relay.*.local.json
 traffic.ndjson
 logs/
 lark-im-resources/

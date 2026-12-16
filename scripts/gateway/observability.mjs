@@ -143,6 +143,7 @@ export async function createObservability(options) {
     port = 47931,
     maximumRecords = 5000,
     getRuntimeStatus = () => ({}),
+    getPairing = () => null,
     sendMessage = null,
     recallMessage = null,
     retryInboundMessage = null,
@@ -234,6 +235,7 @@ export async function createObservability(options) {
     try {
       const body = await fs.readFile(path.join(publicDir, fileName));
       response.writeHead(200, {
+        "X-Frame-Options": "DENY",
         "Content-Type": contentType,
         "Cache-Control": requestPath === "/" ? "no-cache" : "public, max-age=300",
         "X-Content-Type-Options": "nosniff",
@@ -260,6 +262,28 @@ export async function createObservability(options) {
     if (request.method === "POST" && isStopping()) {
       sendJson(response, 503, { ok: false, error: "gateway_stopping", detail: "网关正在完成已接收的任务，请稍后重试" });
       return;
+    }
+    if (url.pathname === "/api/relay/pairing") {
+      const { host, origin } = request.headers;
+      const local = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(request.socket.remoteAddress);
+      const validHost = ["127.0.0.1", "localhost", "[::1]"].some(name => host === name + ":" + server.address().port);
+      if (!local || !validHost || (origin && origin !== "http://" + host) ||
+          (request.method === "POST" && (!origin || request.headers["x-relay-admin"] !== "1" ||
+            request.headers["content-type"] !== "application/json"))) {
+        return sendJson(response, 403, {error:"local_dashboard_only"});
+      }
+      const manager = getPairing();
+      if (!manager) return sendJson(response, 200, {enabled:false});
+      if (request.method === "POST") {
+        try {
+          if (!manager.decide(await readJsonBody(request, 1024))) {
+            return sendJson(response, 409, {error:"stale_request"});
+          }
+        } catch { return sendJson(response, 400, {error:"pairing_failed"}); }
+      } else if (request.method !== "GET") {
+        return sendJson(response, 405, {error:"method_not_allowed"});
+      }
+      return sendJson(response, 200, {enabled:true, ...manager.list()});
     }
     if (url.pathname === "/api/messages/retry") {
       if (request.method !== "POST") {

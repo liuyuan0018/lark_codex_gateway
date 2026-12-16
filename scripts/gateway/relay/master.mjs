@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync } from "
 import { join } from "node:path";
 import { timingSafeEqual } from "node:crypto";
 import { WebSocketServer } from "ws";
+import { digest, pairingService, pairingTLS } from "./pairing.mjs";
 
 const CARD = "card.action.trigger";
 const MESSAGE = "im.message.receive_v1";
@@ -51,7 +52,7 @@ function rules(workers) {
     keys.add(w.token);
     for (const route of routeKeys(w)) assign(route, w.id);
     peers.set(w.id, { allowsCard:scope(w.cardsIn ?? []), allowsRoute:scope(w.allowRoutesIn ?? []),
-      key: Buffer.from(w.token) });
+      key: digest(w.token) });
   }
   return { peers, routes };
 }
@@ -80,16 +81,39 @@ function project(raw) {
 }
 
 export async function startMaster(options, stateDir, ownsLocal = () => false, warn = console.warn) {
-  const {host = "127.0.0.1", port = 47932, tls, workers} = options;
+  const pairingEnabled = options.pairing === true;
+  const {host = pairingEnabled ? "0.0.0.0" : "127.0.0.1", port = 47932, tls, workers = []} = options;
   check(Number.isInteger(port) && port >= 0 && port <= 65535, "Invalid relay port");
-  check(host === "127.0.0.1" || host === "::1" || tls, "Remote workers require TLS");
+  check(host === "127.0.0.1" || host === "::1" || tls || pairingEnabled, "Remote workers require TLS");
   const {peers, routes:fixed} = rules(workers);
   const cardChat = chat => id(chat,"oc_") && [...peers.values()].some(peer => peer.allowsCard(chat));
   mkdirSync(stateDir, {recursive: true, mode: 0o700});
   const file = join(stateDir, "relay-state.json");
   let data = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {cards: {}, pending: [], seen: []};
+  const pairing = pairingEnabled ? pairingService(stateDir, {
+    connected: name => Boolean(live.get(name)?.registered),
+    add(record) {
+      check(!peers.has(record.id), "Duplicate paired identity");
+      peers.set(record.id, {allowsCard:scope(record.cardsIn), allowsRoute:scope(record.allowRoutesIn),
+        key:Buffer.from(record.hash, "hex")});
+    },
+    remove(name) {
+      const cards = Object.fromEntries(Object.entries(data.cards).filter(([,v]) => v.worker !== name));
+      peers.delete(name);
+      live.get(name)?.terminate();
+      for (const [route, worker] of routes) if (worker === name) routes.delete(route);
+      commit({...data, cards, claims:data.claims.filter(([,w]) => w !== name),
+        pending:data.pending.filter(e => e.worker !== name)});
+    },
+  }) : null;
   // Keep offline owners across restarts, subject to the current master's grants.
   const routes = new Map(fixed);
+  // Finish cleanup if the process exited between saving a revocation and clearing its bindings.
+  if (pairingEnabled) {
+    const revoked = name => /^paired-[a-f0-9]{24}$/.test(name) && !peers.has(name);
+    data.cards = Object.fromEntries(Object.entries(data.cards).filter(([,v]) => !revoked(v.worker)));
+    data.pending = data.pending.filter(event => !revoked(event.worker));
+  }
   data.claims = (data.claims || []).filter(([route, name]) =>
     !fixed.has(route) && peers.get(name)?.allowsRoute(route.split(":")[0]));
   for (const [route, name] of data.claims) routes.set(route, name);
@@ -147,12 +171,15 @@ export async function startMaster(options, stateDir, ownsLocal = () => false, wa
     return true;
   }
   const reject = (_, res) => res.writeHead(404).end();
-  const server = tls ? https({cert: readFileSync(tls.cert), key: readFileSync(tls.key)}, reject) : http(reject);
+  const identity = tls ? {cert: readFileSync(tls.cert), key: readFileSync(tls.key)}
+    : pairingEnabled ? pairingTLS(stateDir) : null;
+  const server = identity ? https(identity, reject) : http(reject);
   const wss = new WebSocketServer({noServer:true, maxPayload:maxFrame, perMessageDeflate:false});
   server.on("upgrade", (req, sock, head) => {
+    if (pairing && req.url === "/v1/pair") return pairing.upgrade(req, sock, head);
     const name = req.headers["x-worker-id"];
     const peer = peers.get(name);
-    const supplied = Buffer.from((req.headers.authorization || "").replace(/^Bearer /, ""));
+    const supplied = digest((req.headers.authorization || "").replace(/^Bearer /, ""));
     if (!peer || req.url !== "/v1/events" || req.headers.origin || !req.headers.authorization?.startsWith("Bearer ") ||
         peer.key.length !== supplied.length ||
         !timingSafeEqual(peer.key, supplied) || live.has(name)) return sock.destroy();
@@ -166,6 +193,7 @@ export async function startMaster(options, stateDir, ownsLocal = () => false, wa
       ws.on("close", () => { clearTimeout(registration); live.delete(name); });
       ws.on("message", bytes => {
         try {
+          check(peers.get(name) === peer, "Revoked worker");
           const frame = JSON.parse(bytes);
           if (frame.type === "register") {
             check(Array.isArray(frame.cards) && frame.cards.length <= 5000, "Invalid card registration");
@@ -232,7 +260,7 @@ export async function startMaster(options, stateDir, ownsLocal = () => false, wa
     }
   }, 15000);
   return {
-    port:server.address().port, route,
+    port:server.address().port, route, pairing,
     status: () => ({online, workers:live.size, pending:data.pending.length, routes:routes.size}),
     connected(value) {
       online = value;
@@ -243,6 +271,7 @@ export async function startMaster(options, stateDir, ownsLocal = () => false, wa
     },
     close() {
       clearInterval(heartbeat);
+      pairing?.close();
       for (const ws of live.values()) ws.terminate();
       wss.close();
       server.close();

@@ -138,6 +138,19 @@ main {
   padding: 0 24px 24px;
 }
 
+#pairingPanel {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+#pairingPanel summary { cursor: pointer; font-weight: 600; }
+#pairingRows { max-height: 32vh; overflow: auto; margin-top: 8px; }
+#pairingRows > div { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 6px 0; }
+#pairingRows span { flex: 1 1 240px; overflow-wrap: anywhere; color: var(--text-muted); }
+#pairingRows button { padding: 5px 10px; cursor: pointer; }
+
 .metric-band {
   min-height: 82px;
   border-bottom: 1px solid var(--border);

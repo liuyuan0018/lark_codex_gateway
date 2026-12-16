@@ -70,7 +70,7 @@ flowchart LR
 
 ### 一个机器人连接多个服务
 
-默认独立运行。要共用一个机器人，给主网关和每个子网关分别配置 `relayFile`，指向各自的私有 JSON 文件。主网关独占飞书事件订阅，子网关主动连接主网关。各服务继续自行校验操作者和会话、调用飞书 API。详见[子网关配置、切换与验证](scripts/gateway/relay/README.md)。
+默认独立运行。共用机器人时，主网关在私有 `relayFile` 启用 `{"mode":"master","pairing":true}`，子网关运行 `node scripts/gateway/relay/pair.mjs <主网关IP>`，核对配对码并在主网关观察台确认。主网关独占飞书订阅，各服务自行校验操作者和会话、调用飞书 API。详见[配对、手工配置与验证](scripts/gateway/relay/README.md)。
 
 ```mermaid
 flowchart LR

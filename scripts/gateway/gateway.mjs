@@ -448,6 +448,7 @@ function getRuntimeStatus() {
     shutdownId,
     subscriptionProcessId: larkConsumer?.pid || null,
     relayMode: relayConfig.mode,
+    pairingEnabled: relayConfig.mode === "master" && relayConfig.pairing === true,
     relay: relayMaster?.status(),
     progressCardsForAllGroups: config.progressCardsForAllGroups,
     sessionCardsEnabled: config.sessionCardsEnabled,
@@ -4312,6 +4313,9 @@ function registeredCards() {
   for (const [messageId, card] of Object.entries(state.progressCards)) {
     if (card?.chatId) cards.push({messageId, chatId:card.chatId});
   }
+  if (relayConfig.mode === "worker" && Array.isArray(relayConfig.cardsIn)) {
+    return cards.filter(card => relayConfig.cardsIn.includes(card.chatId));
+  }
   return cards;
 }
 
@@ -4541,8 +4545,10 @@ process.on("SIGINT", () => requestShutdown("SIGINT"));
 process.on("SIGTERM", () => requestShutdown("SIGTERM"));
 
 async function main() {
-  if (process.env.GATEWAY_RELAY_FILE) {
-    const raw = await fs.readFile(process.env.GATEWAY_RELAY_FILE, "utf8");
+  const pairedFile = path.join(config.stateDir,"relay-worker.json");
+  const relayFile = process.env.GATEWAY_RELAY_FILE || (existsSync(pairedFile) && pairedFile);
+  if (relayFile) {
+    const raw = await fs.readFile(relayFile, "utf8");
     try { relayConfig = JSON.parse(raw.replace(/^\uFEFF/, "")); } catch { throw Error("Invalid relay configuration"); }
     if (!["master", "worker", "standalone"].includes(relayConfig?.mode)) throw Error("Invalid relay mode");
     if (relayConfig.mode !== "standalone" && config.pollUserMessages) {
@@ -4558,6 +4564,7 @@ async function main() {
     host: config.dashboardHost,
     port: config.dashboardPort,
     getRuntimeStatus,
+    getPairing: () => relayMaster?.pairing,
     sendMessage: sendProactiveMessage,
     recallMessage: recallBotMessage,
     retryInboundMessage,

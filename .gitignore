@@ -12,6 +12,9 @@ config.json
 *.log
 state.json
 relay-state.json*
+relay-identity.json
+relay-paired.json*
+relay-worker.json
 relay.*.local.json
 traffic.ndjson
 logs/

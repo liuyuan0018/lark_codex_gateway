@@ -1,17 +1,25 @@
 import { readFileSync } from "node:fs";
+import { X509Certificate } from "node:crypto";
 import { WebSocket } from "ws";
 
 // One connection per worker. The caller owns reconnect/backoff and business deduplication.
-export function connectWorker({url, id, token, ca, routes}, {cards, receive, status, getRoutes = () => routes}) {
+export function connectWorker({url, id, token, ca, routes, pinnedCert}, {cards, receive, status, getRoutes = () => routes}) {
   const address = new URL(url);
   if (address.pathname !== "/v1/events" || address.username || address.password ||
       !(address.protocol === "wss:" || (address.protocol === "ws:" && ["127.0.0.1","[::1]"].includes(address.hostname))) ||
       !/^[\w-]{1,64}$/.test(id || "") || !/^[\w-]{32,128}$/.test(token || "")) {
     throw Error("Invalid worker identity or relay endpoint");
   }
+  if (pinnedCert && address.protocol !== "wss:") throw Error("Paired workers require TLS");
+  const pin = pinnedCert && new X509Certificate(pinnedCert).raw;
   const socket = new WebSocket(address, {
     headers: {"X-Worker-Id":id, Authorization:"Bearer " + token},
     ...(ca ? {ca:readFileSync(ca)} : {}), rejectUnauthorized:true,
+    ...(pinnedCert ? {
+      ca:pinnedCert, allowPartialTrustChain:true,
+      checkServerIdentity: (_, cert) => cert.raw.equals(pin)
+        ? undefined : Error("Relay certificate changed"),
+    } : {}),
     handshakeTimeout:10000, maxPayload:1024 * 1024, perMessageDeflate:false,
   });
   let lastPing = Date.now(), lastRegistration = null, awaitingRoutes = false;

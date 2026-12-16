@@ -497,7 +497,75 @@ elements.closeDetail.addEventListener("click", () => {
   renderEvents();
 });
 
+function watchPairing(panel) {
+  const rows = panel.querySelector("#pairingRows");
+  let previous = "", busy = false;
+  async function sync(action, id) {
+    if (busy) return;
+    busy = true;
+    try {
+      const response = await fetch("/api/relay/pairing", action ? {
+        method:"POST", headers:{"Content-Type":"application/json", "X-Relay-Admin":"1"},
+        body:JSON.stringify({action,id}),
+      } : {});
+      if (!response.ok) throw Error();
+      const data = await response.json();
+      panel.hidden = !data.enabled;
+      const key = JSON.stringify(data);
+      if (!data.enabled || key === previous) return;
+      previous = key;
+      const {pending,paired} = data;
+      panel.querySelector("summary").textContent =
+        "子网关配对　" + pending.length + " 待确认 · " + paired.filter(p => p.online).length + "/" + paired.length + " 在线";
+      if (pending.length) panel.open = true;
+      rows.replaceChildren();
+      if (!pending.length && !paired.length) rows.textContent = "在子网关输入本机 IP 即可发起配对。";
+      function render(peer, waiting) {
+        const row = document.createElement("div");
+        const label = document.createElement("strong");
+        label.textContent = peer.ip + "　" + (waiting ? "核对配对码 " + peer.code :
+          (peer.online ? "在线" : "离线") + " · " + peer.id.slice(-8));
+        const scope = document.createElement("span");
+        scope.textContent = !peer.cardsIn ? "等待子网关确认配对码" :
+          ["卡片 " + (peer.cardsIn.join("、") || "无"), "消息路由 " + (peer.allowRoutesIn.join("、") || "无")].join("　");
+        row.append(label,scope);
+        function button(text, action) {
+          const control = document.createElement("button");
+          control.textContent = text;
+          control.disabled = action === "approve" && !peer.cardsIn;
+          control.onclick = () => {
+            if (action === "revoke" && !window.confirm("断开并撤销 " + peer.ip + " 的配对？")) return;
+            void sync(action,peer.id);
+          };
+          row.append(control);
+        }
+        if (waiting) {
+          button("一致，允许配对","approve");
+          button("拒绝","reject");
+        } else button("撤销","revoke");
+        rows.append(row);
+      }
+      pending.forEach(peer => render(peer,true));
+      paired.forEach(peer => render(peer,false));
+    } catch {
+      previous = "";
+      rows.textContent = "配对状态更新失败，正在重新读取。";
+      if (action) window.alert("操作未确认，请检查最新配对状态。");
+    } finally { busy = false; }
+  }
+  function tick() {
+    if (!state.health?.pairingEnabled) {
+      panel.hidden = true;
+      previous = "";
+    } else if (!document.hidden) void sync();
+  }
+  tick();
+  setInterval(tick, 2000);
+}
+
+const pairingPanel = document.getElementById("pairingPanel");
 await refresh();
+if (pairingPanel && ["127.0.0.1","localhost","[::1]"].includes(location.hostname)) watchPairing(pairingPanel);
 connectLiveStream();
 setInterval(() => {
   if (state.health) {

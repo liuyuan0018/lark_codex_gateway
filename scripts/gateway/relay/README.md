@@ -1,8 +1,17 @@
 # 共享一个飞书机器人
 
-同一应用只保留主网关的一条飞书事件订阅。主网关继续用原有的 `event +subscribe` 收原始事件，业务服务主动连接主网关。独立运行时省略 `relayFile`，或在该文件中指定 `{"mode":"standalone"}`。各实例使用独立的 stateDir 和看板端口。
+同一应用只保留主网关的一条飞书事件订阅。主网关继续用原有的 `event +subscribe` 收原始事件，业务服务主动连接主网关。各实例使用独立的 stateDir 和看板端口。没有配对文件和 `relayFile` 时默认独立运行。显式 `relayFile` 优先。
 
-## 配置
+## 用 IP 配对
+
+1. 两端更新到支持配对的版本，在仓库根目录执行 `npm ci --prefix scripts/gateway/relay --ignore-scripts`。保留各自的飞书 API 和业务配置，关闭 `pollUserMessages`。停掉子网关原有的飞书订阅。
+2. 主网关的私有配置里用 `relayFile` 指向私有 JSON 文件，最小内容为 `{"mode":"master","pairing":true}`。已有主网关保留原规则，增加 `pairing`，重启生效。默认监听 `0.0.0.0:47932`，已有 `host` 需允许局域网连接。仅对可信机器开放这个端口。已有明文回环客户端需同步切到 WSS。可沿用 `tls` 证书，否则首次启动用 OpenSSL 自动生成两年有效的证书，Windows 支持标准路径的 Git 自带 OpenSSL。
+3. 子网关无需配置 `relayFile`。运行 `node scripts/gateway/relay/pair.mjs <主网关IP>`。只连接指定地址的 47932 端口。主机本地打开 [观察台](http://127.0.0.1:47931/)，如有自定义端口请替换。两端独立显示本次 TLS 连接的八位配对码。一致时在子网关按回车，主机核对来源和范围，点击「一致，允许配对」。申请两分钟过期。管理操作仅限主机本地。
+4. 配对成功后按原方式启动子网关。自动读取私有 stateDir 下的 `relay-worker.json`，校验固定证书并重连。消息范围来自已有 chatRoutes 和 topicChatRoutes，卡片范围还包含 progressCardChatIds 和 allowedChatIds。卡片桥可用 `node scripts/gateway/relay/pair.mjs <主网关IP> --board <私有文件路径> <聊天ID>`，只申请指定聊天的卡片。配对不传递飞书密钥或主网关配置。
+
+主网关私有目录的 `relay-identity.json` 含私钥，`relay-paired.json` 保存授权范围和凭证摘要。子网关文件含独立凭证，均应限制访问。观察台可撤销配对，立即断开并清除该实例的绑定及未确认队列。更换证书、主机地址或扩大授权范围时，先停子网关、处理完队列、撤销旧配对，再移走旧子网关文件并重新配对。撤销后子网关不会自动直连飞书。恢复独立模式前必须确认主网关已停用该机器人。
+
+## 手工配置
 
 1. 在每台参与机器的仓库根目录执行 `npm ci --prefix scripts/gateway/relay --ignore-scripts`。默认独立运行不加载这个依赖。
 2. 在私有配置目录为每个 worker 生成独立凭证，例如用 `node -p "require('node:crypto').randomBytes(32).toString('hex')"`。保管好凭证和主网关状态目录，不要放到静态站点、版本库或会话中。

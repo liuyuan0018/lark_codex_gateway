@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
     <title>飞书网关观察台</title>
-    <link rel="stylesheet" href="/styles.css?v=20260822-dynamic-allowed-chats">
+    <link rel="stylesheet" href="/styles.css?v=relay-pair">
   </head>
   <body>
     <header class="topbar">
@@ -23,6 +23,10 @@
     </header>
 
     <main>
+      <details id="pairingPanel" hidden>
+        <summary>子网关配对</summary>
+        <div id="pairingRows"></div>
+      </details>
       <section class="metric-band" aria-label="运行指标">
         <div class="metric">
           <span>运行时间</span>
@@ -177,6 +181,6 @@
         </div>
       </article>
     </template>
-    <script type="module" src="/app.js?v=20260822-pending-reject-v2"></script>
+    <script type="module" src="/app.js?v=relay-pair"></script>
   </body>
 </html>

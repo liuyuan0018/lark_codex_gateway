@@ -26,6 +26,15 @@ export function progressCardRequest({ event, messageId, card }) {
   if (create) {
     body.msg_type = "interactive";
     body.uuid = replyIdempotencyKey(event, "progress-card");
+    if (event.chat_wide_card && event.chat_type === "group") {
+      if (!/^oc_[a-zA-Z0-9_-]+$/.test(event.chat_id)) throw new Error("Invalid group id");
+      body.receive_id = event.chat_id;
+      return {
+        args: ["api", "POST", "/open-apis/im/v1/messages", "--params", '{"receive_id_type":"chat_id"}',
+          "--as", "bot", "--data", "-", "--format", "json"],
+        input: JSON.stringify(body),
+      };
+    }
     if (event.group_thread_key) body.reply_in_thread = true;
   }
   return {

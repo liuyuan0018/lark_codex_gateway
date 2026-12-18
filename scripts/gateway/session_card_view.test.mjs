@@ -59,24 +59,57 @@ test("full-width layout keeps the latest attributed message visible, older ones 
   assert.deepEqual(children(card.body).filter((el) => el.tag === "button"), [button]);
 });
 
-test("a long final answer remains intact behind a single-line preview", () => {
+test("direct group cards expose only progress or the result, keeping controls and history in More", () => {
+  const view = { key, threadId, title: "飞书 · 群名", route: { chat_wide_card: true },
+    status: "running", progressNote: "正在检查构建", stopToken: "secret",
+    messages: [{ author: "提问者", senderId: "ou_user", text: "恢复了吗" }] };
+  for (const completed of [false, true]) {
+    if (completed) {
+      view.status = "completed";
+      view.messages.push({ author: "Codex", text: "已经恢复" });
+    }
+    const card = buildSessionCard(view);
+    const more = card.body.elements.find(el => el.tag === "collapsible_panel");
+    assert.equal(more.expanded, false);
+    assert.equal(more.header.title.content, "More");
+    assert.ok(more.elements.some(el => el.tag === "input" && el.behaviors[0].value.reply === key));
+    assert.match(JSON.stringify(more), /恢复了吗/);
+    assert.match(JSON.stringify(more), /Codex Session ID/);
+    assert.doesNotMatch(JSON.stringify(card), /群名|"tag":"form"/);
+    const visible = JSON.stringify(card.body.elements.filter(el => el !== more));
+    assert.doesNotMatch(visible, /恢复了吗|提问者|Codex Session ID|更早的/);
+    assert.equal(card.config.summary.content, completed ? "已经恢复" : "正在检查构建");
+    if (completed) {
+      assert.match(visible, /已经恢复/);
+      assert.doesNotMatch(visible, /正在检查构建|停止任务|本轮已完成/);
+      assert.deepEqual(card.body.elements.map(el => el.tag), ["markdown", "collapsible_panel"]);
+    } else {
+      assert.match(visible, /正在检查构建/);
+      const [status, progress, panel] = card.body.elements;
+      assert.equal(status.columns[0].width, "weighted");
+      assert.match(status.columns[0].elements[0].text.content, /运行中/);
+      assert.equal(status.columns.at(-1).elements[0].text.content, "停止任务");
+      assert.equal(progress.text.content, "正在检查构建");
+      assert.equal(panel, more);
+      assert.equal(card.body.elements.at(-1), more);
+      assert.doesNotMatch(JSON.stringify(more), /stop_codex_turn/);
+    }
+  }
+});
+
+test("a long final answer remains intact at the root", () => {
   const answer = "Summary\n" + "x".repeat(5992);
   const card = buildSessionCard({ key, status: "completed", messages: [{ author: "Codex", text: answer }] });
-  const panel = card.body.elements.find(el => el.tag === "collapsible_panel");
-  assert.equal(panel.expanded, false);
-  const preview = card.body.elements[card.body.elements.indexOf(panel) - 1];
-  assert.equal(preview.content, "<font color='grey'>Codex</font>　Summary");
-  assert.equal(panel.header.title.content, "继续阅读");
-  assert.equal(panel.elements[0].content, answer.slice(8));
+  assert.ok(!card.body.elements.some(el => el.tag === "collapsible_panel"));
+  assert.equal(card.body.elements[2].text.content, "Codex　" + answer);
 });
 
 test("newest first, compact prose and inline code preserve the journal and same-minute ordering", () => {
   const messages = ["first", "second", "**结果**\n\n    `a_b()`\n\n" + "尾".repeat(130)]
     .map(text => ({ author: "A", time: "12:34", text }));
   const card = buildSessionCard({ key, messages });
-  const [latest, rest, history] = card.body.elements.slice(2);
-  assert.ok(latest.content.endsWith("**结果**"));
-  assert.equal(rest.elements[0].content, "    `a_b()`\n" + "尾".repeat(130));
+  const [latest, history] = card.body.elements.slice(2);
+  assert.ok(latest.content.endsWith("**结果**\n    `a_b()`\n" + "尾".repeat(130)));
   assert.ok(history.elements[0].content.endsWith("second"));
   assert.ok(history.elements[1].content.endsWith("first"));
   assert.equal(messages[0].text, "first");
@@ -110,7 +143,10 @@ test("status and stop action come only from this running turn, without leaking p
   const running = buildSessionCard(view);
   assert.match(JSON.stringify(running), /第 2\/3 步/);
   assert.doesNotMatch(JSON.stringify(running), /private|12345\}|tokenUsage|正在查阅文件/);
-  const stop = running.body.elements.find((el) => el.tag === "button");
+  const statusRow = running.body.elements[1];
+  assert.match(statusRow.columns[0].elements[0].text.content, /第 2\/3 步.*14:15/);
+  const stop = statusRow.columns.at(-1).elements[0];
+  assert.equal(stop.tag, "button");
   assert.equal(stop.size, "small");
   assert.deepEqual(stop.behaviors, [{ type: "callback", value: { action: "stop_codex_turn", token: "turn-secret" } }]);
   for (const status of ["idle", "preparing", "stopping", "stopped", "completed", "failed", "interrupted",
@@ -164,7 +200,43 @@ test("only validated open IDs enter person markup, distinct senders with the sam
   assert.equal(elements.filter(el => el.text?.tag === "plain_text").reduce((n, el) => n + el.text.content.split(injection).length - 1, 0), 4);
 });
 
-test("Codex links stay clickable in previews, folded answers and history", () => {
+test("report tables, headings and paragraphs stay separate after lists and in history", () => {
+  const table = "| 类型 | 今日 | 累计 |\n|---|---:|---:|\n| Android | 134 | 194 |";
+  const link = "[报告](https://example.org/#latest)";
+  const messages = [
+    { author: "Codex", text: table },
+    { author: "Codex", text: ["结果", link, table, "### 客户端", "- `lib.so` 38 次\n- 其他 9 次",
+      "高频错误", "### 服务端", "| 异常 | 次数 |\n|---|---:|\n| 导航 | 38 |", "**建议**"].join("\n\n") },
+  ];
+  const card = buildSessionCard({ key, status: "completed", messages });
+  const root = card.body.elements;
+  const [history] = root.filter(el => el.tag === "collapsible_panel");
+  assert.equal(history.expanded, false);
+  assert.match(history.header.title.content, /更早的 1 条/);
+  const rows = "**类型**\nAndroid　今日：134　累计：194";
+  const tables = root.filter(el => el.tag === "table");
+  assert.equal(tables.length, 2);
+  assert.deepEqual(tables[0].columns.map(c => c.display_name), ["类型", "今日", "累计"]);
+  assert.deepEqual(tables[0].columns.map(c => c.horizontal_align), ["left", "right", "right"]);
+  assert.deepEqual(tables[0].rows, [{ c0: "Android", c1: "134", c2: "194" }]);
+  assert.deepEqual(tables[1].rows, [{ c0: "导航", c1: "38" }]);
+  assert.deepEqual(root.slice(3, root.indexOf(history)).map(el => el.content ?? el.tag), [link, "table",
+    "**客户端**", "• `lib.so` 38 次\n• 其他 9 次", "高频错误", "**服务端**", "table", "**建议**"]);
+  assert.ok(history.elements[0].content.endsWith(rows));
+  assert.equal(messages[0].text, table);
+});
+
+test("fenced examples and member text do not become report sections", () => {
+  const body = "### 示例\n| A | B |\n|---|---|\n| x | y |";
+  const messages = [{ author: "Codex", text: "```\n" + body + "\n```" },
+    { author: "Codex", senderId: "ou_member", text: body }, { author: "Codex", text: "完成" }];
+  const history = buildSessionCard({ key, messages }).body.elements.find(el => el.tag === "collapsible_panel");
+  assert.equal(history.elements.length, 2);
+  assert.ok(history.elements[1].text.content.includes(body));
+  assert.doesNotMatch(history.elements[0].content, /\*\*示例\*\*/);
+});
+
+test("Codex links stay clickable in the latest answer and history", () => {
   const link = "[服务端异常筛选网页](http://10.0.0.7:18761/atom/a_b/?day=14&count=3#server)";
   const old = "[历史](https://example.org/path)";
   const messages = [
@@ -219,4 +291,18 @@ test("bounded messages fit the actual serialized UTF-8 budget without dropping c
   assert.match(json, /stop_codex_turn/);
   assert.equal(card.body.elements.filter((el) => el.tag === "form").length, 2);
   assert.throws(() => buildSessionCard({ ...example, stopToken: "x".repeat(31000) }), /30 KB/);
+});
+
+test("a leading table keeps its author, inline markup and all rows, with five native tables at most", () => {
+  const table = "| 名称 | 数量 |\n|---|---:|\n" + "| [详情](https://example.org/) `code` | 1,234 |\n".repeat(11);
+  const card = buildSessionCard({ key, messages: [{ author: "Codex", text: (table + "\n").repeat(6) }], status: "completed" });
+  const root = card.body.elements;
+  assert.equal(root[2].text.content, "Codex");
+  assert.equal(root.filter(el => el.tag === "table").length, 5);
+  assert.equal(root[3].page_size, 10);
+  assert.equal(root[3].rows.length, 11);
+  assert.equal(root[3].columns[0].data_type, "markdown");
+  assert.equal(root[3].rows[0].c0, "[详情](https://example.org/) `code`");
+  assert.equal(root[3].rows[0].c1, "1,234");
+  assert.ok(root[8].content.includes("数量：1,234"));
 });

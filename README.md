@@ -77,7 +77,7 @@ The default mode is standalone. To share a bot, enable `{"mode":"master","pairin
 | Route | Inbound identity | Requires `@Bot` | Codex task | Reply behavior |
 | --- | --- | --- | --- | --- |
 | Ordinary group in `allowedChatIds` | Bot event | Yes to start a discussion | One task per message thread | Replied in the message thread |
-| Fixed route in `chatRoutes` | Bot event | Yes to start a group discussion | Existing task from configuration | Group replies stay in the message thread |
+| Fixed route in `chatRoutes` | Bot event | Yes for each direct group request or to start a thread | Existing task from configuration | Thread replies by default, optionally reply in the group |
 | Topic chat, or opted-in regular chat, in `topicChatRoutes` | Authorized-user polling of user and external-app messages | No | One task per topic/root message by default; `sessionScope: "chat"` shares one task for the whole chat | Approval by default; configurable per route |
 | Document comment | Feishu event | Event-dependent | Top-level `threadId` | Sent immediately |
 
@@ -132,11 +132,11 @@ You may also set `LARK_CODEX_GATEWAY_CONFIG` to an explicit path. On macOS, rest
 chmod 600 "$HOME/Library/Application Support/lark-codex-gateway/config.json"
 ```
 
-The bundled MCP configuration uses `user://lark-codex-gateway/config.json`, which resolves to the platform-specific private path above. Gateway tools read this path when starting a missing service. To apply changes to a running gateway, run `restart`. Reload the Codex Plugin when changing `LARK_CODEX_GATEWAY_CONFIG` or switching to a different configuration path.
+The bundled MCP configuration uses `user://lark-codex-gateway/config.json`, which resolves to the platform-specific private path above. MCP initialization and tool calls never start the gateway. To apply changes to a running gateway, run `restart`. Reload the Codex Plugin when changing `LARK_CODEX_GATEWAY_CONFIG` or switching to a different configuration path.
 
-### 4. Start through Codex
+### 4. Start the gateway manually
 
-Open a new Codex task and ask `Show the current Feishu gateway status`. The installed Plugin starts the local gateway when its MCP tool is first used.
+From the plugin root, run `node scripts/service.mjs start` to receive Feishu events. Use `node scripts/service.mjs status` to check the service and `node scripts/service.mjs stop` to stop it.
 
 Open [http://127.0.0.1:47931](http://127.0.0.1:47931) and confirm that the gateway is connected and polling is running.
 
@@ -162,9 +162,10 @@ Start with [`config.example.json`](config.example.json). The most important fiel
 | `allowedChatIds` | Ordinary chats that may enter through explicit Bot events. |
 | `commandSenderIds` | Users whose explicit `@Bot` requests must receive a Codex response. |
 | `progressCardsForAllGroups` | Defaults to `true` for all authorized groups. Grants no chat access. |
+| `compactCardChatIds` | Use compact cards in these groups without changing thread routing. More contains history, session ID and reply input. |
 | `progressCardChatIds` | Additional chat IDs. Defaults to an empty list. Direct chats require an explicit ID. |
 | `sessionCardsEnabled` | Defaults to `true`. Set to `false` to keep a separate progress card for each request. |
-| `chatRoutes` | Fixed ordinary-chat bindings to existing Codex task UUIDs. |
+| `chatRoutes` | Fixed ordinary-chat bindings to existing Codex task UUIDs. Set `replyInThread: false` to send standalone group messages without quotes or subtopics. The shared card shows progress or the result. Expand More for history, session ID and a reply field that submits on Enter. |
 | `topicChatRoutes` | Threaded polling configuration, including optional regular-chat opt-in, project Skill, initialization prompt, reply approval policy, and `sessionScope` (`thread` by default or `chat` to share one Codex task across the whole chat). Each route can override `codexModel` and `codexReasoningEffort` independently for new and resumed turns. |
 | `pollUserMessages` | Enables user-identity polling for `topicChatRoutes` only. It accepts user and external-app messages while excluding this gateway Bot's own messages. |
 | `pollIntervalMs` | Delay between topic-chat polls; defaults to `5000`. |
@@ -173,13 +174,13 @@ Start with [`config.example.json`](config.example.json). The most important fiel
 
 ### Task progress cards
 
-A session card follows one Codex session in one chat and discussion. It shows the session ID, the current activity or plan step, and the latest message with its author and time. The card fills the available width and keeps the reply field and button on one line. During single-sender turns the card also shows the active step name and latest filtered public progress update. Neither is saved to the discussion, and both disappear when the turn ends. Expand a long reply to read the remainder. Up to seven earlier messages appear newest first. Chat text supports bold and inline code. Integrations can pass a participants array of role and name pairs alongside the title. These labels do not notify anyone. The gateway uses native Codex events and combines routine updates every two seconds. Questions and final states update immediately. No extra model calls are needed.
+In groups, the gateway replies to the last bot mention in a batch with a new card for the same discussion and session. After saving the new message ID it makes the previous card read-only. Compact group cards (`compactCardChatIds` or `replyInThread: false`) always keep earlier results read-only. For other groups, set `recallReplacedSessionCards` to `true` in private configuration to recall that card instead, with a read-only fallback if recall fails. In-card replies, unmentioned follow-ups and direct chats update in place. It shows the session ID, the current activity or plan step, and the latest message with its author and time. The card fills the available width and keeps the reply field and button on one line. During single-sender turns the card also shows the active step name and latest filtered public progress update. Neither is saved to the discussion, and both disappear when the turn ends. The latest reply is fully expanded at the card root with up to five native tables. Up to seven earlier messages appear newest first in a collapsed panel, with tables shown as labelled text. Chat text supports bold and inline code. Integrations can pass a participants array of role and name pairs alongside the title. These labels do not notify anyone. The gateway uses native Codex events and combines routine updates every two seconds. Questions and final states update immediately. No extra model calls are needed.
 
 To limit cards to selected chats, set `progressCardsForAllGroups` to `false`, add chat IDs to `progressCardChatIds` and restart the gateway. Direct chats always require an explicit ID. Allow the bot to send and update shared cards and enable the `card.action.trigger` long-connection callback in Feishu Developer Console. The gateway uses its existing subscription.
 
 - A direct bot message or an explicit group mention starts a card. Accepted follow-ups can reuse it. The gateway skips batches spanning discussions, routes requiring reply approval, polling, document comments and chats with replies disabled.
 - The latest requester can reply on the card. During a turn the gateway uses `turn/steer`. When idle it resumes the same session. A stale binding cannot create a replacement session. Requests from chat use the same card for the final answer. A separate reply is sent only if no session card is available, delivery fails, or the answer exceeds card capacity.
-- Questions appear one at a time and expire after five minutes each. Secret questions stay off the card. Only the current requester can stop a task. Mixed-sender batches omit questions and stop controls.
+- Questions appear one at a time and expire after five minutes each. Secret questions stay off the card. By default only the current requester can stop a task. Set `groupCardAdmin` with `openId` and display `name` in private configuration to allow that account to reply, answer and stop tasks on authorized group session cards. The gateway checks the operator ID and preserves the original requester and session binding. Direct chats are unaffected. Mixed-sender batches omit questions and stop controls.
 
 Keep `state.json` private. Its `sessionCards` entries include route and sender identifiers, up to eight recent messages, and callback IDs for deduplication. Bindings expire after 14 days. On restart the gateway removes invalid bindings, marks unfinished turns interrupted and retries failed card updates without replaying tasks. Health reports `sessionCardsEnabled` and `sessionCardCount`.
 

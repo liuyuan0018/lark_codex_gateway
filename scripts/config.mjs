@@ -142,6 +142,9 @@ function normalizeConfig(raw, configPath) {
     if (threadTitle.length > 120) {
       throw new Error(`chatRoutes[${index}].threadTitle 不能超过 120 个字符`);
     }
+    if (route.replyInThread !== undefined && typeof route.replyInThread !== "boolean") {
+      throw new Error(`chatRoutes[${index}].replyInThread 必须是布尔值`);
+    }
     return chatId;
   });
   if (new Set(fixedRouteChatIds).size !== fixedRouteChatIds.length) {
@@ -227,6 +230,10 @@ function normalizeConfig(raw, configPath) {
   for (const chatId of progressCardChatIds) {
     if (!CHAT_ID_PATTERN.test(chatId)) throw new Error("progressCardChatIds 包含无效的飞书 chat_id");
   }
+  const compactCardChatIds = stringArray(raw.compactCardChatIds, "compactCardChatIds") ?? [];
+  for (const chatId of compactCardChatIds) {
+    if (!CHAT_ID_PATTERN.test(chatId)) throw new Error("compactCardChatIds 包含无效的飞书 chat_id");
+  }
   const acceptedMessageTypes = stringArray(raw.acceptedMessageTypes, "acceptedMessageTypes") ?? ["text", "post"];
   const allowedSenderIds = stringArray(raw.allowedSenderIds, "allowedSenderIds") ?? [];
   for (const senderId of allowedSenderIds) {
@@ -248,6 +255,11 @@ function normalizeConfig(raw, configPath) {
     chatMentionSenderIds[chatId] = senderIds;
   }
   const commandSenderIds = stringArray(raw.commandSenderIds, "commandSenderIds") ?? [];
+  const admin = raw.groupCardAdmin;
+  if (admin !== undefined && (typeof admin?.openId !== "string" || !OPEN_ID_PATTERN.test(admin.openId) ||
+      typeof admin.name !== "string" || !admin.name.trim() || admin.name.length > 72)) {
+    throw Error("groupCardAdmin requires a valid openId and name");
+  }
   for (const senderId of commandSenderIds) {
     if (!OPEN_ID_PATTERN.test(senderId)) {
       throw new Error(`commandSenderIds 包含无效的飞书 open_id：${senderId}`);
@@ -281,8 +293,11 @@ function normalizeConfig(raw, configPath) {
     allowedChatIds: [...new Set(allowedChatIds)],
     progressCardsForAllGroups: raw.progressCardsForAllGroups !== false,
     sessionCardsEnabled: raw.sessionCardsEnabled !== false,
+    recallReplacedSessionCards: raw.recallReplacedSessionCards === true,
     progressCardChatIds: [...new Set(progressCardChatIds)],
+    compactCardChatIds: [...new Set(compactCardChatIds)],
     commandSenderIds: [...new Set(commandSenderIds)],
+    ...(admin ? { groupCardAdmin: { openId: admin.openId, name: admin.name.trim() } } : {}),
     allowedSenderIds: [...new Set(allowedSenderIds)],
     anySenderChatIds: [...new Set(anySenderChatIds)],
     chatMentionSenderIds,
@@ -429,12 +444,15 @@ export function gatewayEnvironment(config, fingerprint, configPath = "") {
     LARK_ALLOWED_CHAT_IDS: config.allowedChatIds.join(","),
     LARK_PROGRESS_CARDS_FOR_ALL_GROUPS: config.progressCardsForAllGroups === false ? "0" : "1",
     LARK_SESSION_CARDS_ENABLED: config.sessionCardsEnabled === false ? "0" : "1",
+    LARK_RECALL_REPLACED_SESSION_CARDS: config.recallReplacedSessionCards ? "1" : "0",
+    LARK_COMPACT_CARD_CHAT_IDS: (config.compactCardChatIds ?? []).join(","),
     LARK_PROGRESS_CARD_CHAT_IDS: (config.progressCardChatIds ?? []).join(","),
     LARK_ALLOWED_SENDER_IDS: config.allowedSenderIds.join(","),
     LARK_ANY_SENDER_CHAT_IDS: config.anySenderChatIds.join(","),
     LARK_CHAT_MENTION_SENDER_IDS: JSON.stringify(config.chatMentionSenderIds ?? {}),
     LARK_REQUIRE_BOT_MENTION: config.requireBotMention ? "1" : "0",
     LARK_COMMAND_SENDER_IDS: config.commandSenderIds.join(","),
+    LARK_GROUP_CARD_ADMIN: JSON.stringify(config.groupCardAdmin ?? null),
     LARK_ALLOW_UNCONFIGURED_CHATS: config.allowUnconfiguredChats ? "1" : "0",
     LARK_ACCEPTED_MESSAGE_TYPES: config.acceptedMessageTypes.join(","),
     LARK_ACCEPT_GROUP_MESSAGES: config.acceptGroupMessages ? "1" : "0",

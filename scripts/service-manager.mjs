@@ -66,7 +66,7 @@ async function dashboardPortInUse(config) {
   });
 }
 
-function isGateway(health) {
+export function isGateway(health) {
   return health?.ok === true &&
     typeof health.gatewayVersion === "string" &&
     Number.isSafeInteger(health.processId) && health.processId > 0;
@@ -253,10 +253,9 @@ async function startLockedGateway({
   configFingerprint,
   expectedVersion,
   replaceExisting = false,
-  reuseExisting = false,
 }) {
   const current = await inspectGateway(config);
-  if (current && !replaceExisting && (reuseExisting || healthMatches(current, expectedVersion, configFingerprint))) {
+  if (current && !replaceExisting && healthMatches(current, expectedVersion, configFingerprint)) {
     return { health: current, started: false, logs: null };
   }
   if (current && !replaceExisting) {
@@ -319,13 +318,4 @@ async function startLockedGateway({
     }
   }
   throw new Error(`等待飞书网关就绪超时。日志：${stderrLog}`);
-}
-
-export async function ensureGateway(options) {
-  const current = await getGatewayHealth(options.config).catch(() => null);
-  if (isGateway(current)) {
-    return current;
-  }
-  const result = await startGateway({ ...options, reuseExisting: true });
-  return result.health;
 }

@@ -33,7 +33,7 @@ Use the plugin MCP tools as the authoritative runtime source:
 - Image-bearing inbound messages include internal `attachment_download_queued` and `attachment_downloaded` records. The image bytes are stored only under the gateway state directory and are passed to Codex as local image inputs; the traffic record reports counts and sizes, not a public URL.
 - Before starting each Codex App Server process, the gateway reads the active provider and its `env_key` from the user's `~/.codex/config.toml`. When that variable is absent from the gateway process, it resolves the value from the operating-system user environment on Windows or macOS and passes it only to the Codex child process. Missing variables fail before a Codex turn starts and the error names the variable without exposing its value.
 
-The plugin MCP process starts the gateway and dashboard when they are not already healthy. Do not start a second gateway process manually after a tool reports a healthy service.
+MCP initialization and tools never launch the service. Only start or restart the gateway when explicitly requested. Run `node scripts/service.mjs start` from the plugin root to start it.
 
 When explaining a missing response, distinguish these stages explicitly: event received, filtered, queued, Codex processing, sending, sent, and failed. Cite the event time and business ID when present.
 

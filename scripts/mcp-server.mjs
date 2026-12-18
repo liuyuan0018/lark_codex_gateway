@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 
 import { loadGatewayConfig, resolveGatewayConfigPath } from "./config.mjs";
 import {
-  ensureGateway as ensureGatewayService,
+  getGatewayHealth,
+  isGateway,
   gatewayDashboardUrl,
 } from "./service-manager.mjs";
 
@@ -19,10 +20,6 @@ const JsonRpcError = {
   INVALID_PARAMS: -32602,
   INTERNAL_ERROR: -32603,
 };
-
-let lastStartError = "";
-let dashboardUrl = "";
-let ensurePromise = null;
 
 function send(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -52,31 +49,17 @@ async function fetchJson(url, timeoutMs = 2500, options = {}) {
   return body;
 }
 
-function ensureGateway() {
-  if (!ensurePromise) {
-    ensurePromise = loadGatewayConfig(pluginRoot, configPath).then(({
-      config,
-      fingerprint: configFingerprint,
-    }) => {
-      dashboardUrl = gatewayDashboardUrl(config);
-      return ensureGatewayService({
-        pluginRoot,
-        config,
-        configPath,
-        configFingerprint,
-        expectedVersion: manifest.version,
-      });
-    }).then((health) => {
-      lastStartError = "";
-      return health;
-    }).catch((error) => {
-      lastStartError = error instanceof Error ? error.message : String(error);
-      throw error;
-    }).finally(() => {
-      ensurePromise = null;
-    });
-  }
-  return ensurePromise;
+async function runningGateway() {
+  const { config } = await loadGatewayConfig(pluginRoot, configPath);
+  const url = gatewayDashboardUrl(config);
+  const health = await getGatewayHealth(config).catch(error => {
+    if (error.cause?.code === "ECONNREFUSED") {
+      throw new Error("网关未运行。需要时请在插件目录执行 node scripts/service.mjs start");
+    }
+    throw new Error("无法读取网关状态 " + url + " (" + error.message + ")");
+  });
+  if (!isGateway(health)) throw new Error("管理端口未返回有效的网关状态");
+  return { ...health, dashboardUrl: url };
 }
 
 function toolResult(text, structuredContent) {
@@ -88,7 +71,7 @@ function toolResult(text, structuredContent) {
 
 async function gatewayStatus() {
   try {
-    const health = await ensureGateway();
+    const health = await runningGateway();
     return toolResult(
       `飞书网关${health.connectionState === "connected" ? "已连接" : "状态为 " + health.connectionState}。观察页：${health.dashboardUrl}`,
       health,
@@ -96,13 +79,13 @@ async function gatewayStatus() {
   } catch (error) {
     return toolResult(
       `飞书网关未就绪：${error.message}`,
-      { ok: false, dashboardUrl, error: error.message, lastStartError },
+      { ok: false, error: error.message },
     );
   }
 }
 
 async function gatewayEvents(args) {
-  const health = await ensureGateway();
+  const health = await runningGateway();
   const limit = Math.min(Math.max(Number.parseInt(args.limit ?? "100", 10) || 100, 1), 500);
   const params = new URLSearchParams({ limit: String(limit) });
   for (const key of ["direction", "kind", "status", "query"]) {
@@ -115,7 +98,7 @@ async function gatewayEvents(args) {
 }
 
 async function gatewaySendMessage(args) {
-  const health = await ensureGateway();
+  const health = await runningGateway();
   const result = await fetchJson(`${health.dashboardUrl}/api/messages`, 90000, {
     method: "POST",
     headers: { "Content-Type": "application/json; charset=utf-8" },
@@ -135,7 +118,7 @@ async function gatewaySendMessage(args) {
 }
 
 async function gatewayRecallMessage(args) {
-  const health = await ensureGateway();
+  const health = await runningGateway();
   const result = await fetchJson(`${health.dashboardUrl}/api/messages/recall`, 90000, {
     method: "POST",
     headers: { "Content-Type": "application/json; charset=utf-8" },
@@ -155,7 +138,7 @@ async function handleToolCall(name, args = {}) {
     return gatewayEvents(args);
   }
   if (name === "lark_gateway_dashboard") {
-    const health = await ensureGateway();
+    const health = await runningGateway();
     return toolResult(`飞书网关观察页：${health.dashboardUrl}`, {
       ok: true,
       dashboardUrl: health.dashboardUrl,
@@ -212,7 +195,7 @@ const tools = [
   {
     name: "lark_gateway_status",
     title: "Get Feishu Gateway Status",
-    description: "Read the current Feishu-to-Codex gateway health, queue, counters, connection state, and dashboard URL. The plugin starts the gateway first when needed.",
+    description: "Read the current Feishu-to-Codex gateway health, queue, counters, connection state, and dashboard URL. This check never starts the gateway.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -236,23 +219,20 @@ const tools = [
   {
     name: "lark_gateway_dashboard",
     title: "Get Feishu Gateway Dashboard",
-    description: "Return the local browser URL for the Feishu gateway observability dashboard, starting the gateway first when needed.",
+    description: "Return the local browser URL for the Feishu gateway observability dashboard if the gateway is running.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
 ];
 
-const bootstrapPromise = ensureGateway().catch(() => null);
-
 async function handleRequest(message) {
   const { id, method, params } = message;
   if (method === "initialize") {
-    await bootstrapPromise;
     sendResult(id, {
       protocolVersion: params?.protocolVersion ?? "2025-11-25",
       capabilities: { tools: {} },
       serverInfo: { name: "Feishu Codex Gateway", version: manifest.version },
-      instructions: "Use the gateway tools to send or recall Bot messages and inspect the local Feishu-to-Codex service and traffic. The MCP server ensures that the gateway and its dashboard are running when the plugin starts.",
+      instructions: "Use the gateway tools to send or recall Bot messages and inspect the local Feishu-to-Codex service and traffic. Gateway startup is manual. Only run node scripts/service.mjs start when the user asks to start it.",
     });
     return;
   }

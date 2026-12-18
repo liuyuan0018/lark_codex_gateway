@@ -242,7 +242,7 @@ function readChatRoutes(name) {
     if (routes.has(chatId)) {
       throw new Error(`${name} 包含重复的 chatId: ${chatId}`);
     }
-    routes.set(chatId, { chatId, threadId, threadTitle });
+    routes.set(chatId, { chatId, threadId, threadTitle, replyInThread: item.replyInThread !== false });
   }
   return routes;
 }
@@ -484,6 +484,7 @@ function getRuntimeStatus() {
     allowedChatCount: config.allowedChatIds.size,
     fixedChatRoutes: [...config.chatRoutes.values()].map((route) => ({
       chatId: route.chatId,
+      replyInThread: route.replyInThread,
       threadId: route.threadId,
       threadTitle: route.threadTitle,
     })),
@@ -752,6 +753,7 @@ function acceptsMessageEvent(event) {
   }
   const topicRoute = config.topicChatRoutes.get(event.chat_id);
   const continuedGroupThread = event.chat_type === "group" && event.ingress !== "user_poll" &&
+    config.chatRoutes.get(event.chat_id)?.replyInThread !== false &&
     event.sender_type === "user" &&
     (!topicRoute || (topicRoute.allowRegularChat && verifiedPollingChatModes.get(event.chat_id) !== "topic")) &&
     findGroupThread(event, state.groupThreads[event.chat_id]).continued;
@@ -1212,6 +1214,9 @@ function allowedCardRoute(route, initialThread) {
 }
 
 const sessionCards = createSessionCards({
+  compactCardChatIds: readSet("LARK_COMPACT_CARD_CHAT_IDS"),
+  recall: process.env.LARK_RECALL_REPLACED_SESSION_CARDS === "1" ? recallBotMessage : undefined,
+  groupCardAdmin: JSON.parse(process.env.LARK_GROUP_CARD_ADMIN || "null"),
   send: cardTransport.send,
   records: () => state.sessionCards,
   save: saveState,
@@ -1238,6 +1243,7 @@ const sessionCards = createSessionCards({
 
 function sessionCardRoute(event) {
   return { ...approvalEventSnapshot(event), sender_name: event.sender_name,
+    chat_wide_card: event.chat_wide_card,
     sender_type: event.sender_type, root_message_id: event.root_message_id,
     native_thread_id: event.native_thread_id || event.current_message?.thread_id || "",
     mentioned: eventMentionsCurrentBot(event) };
@@ -2755,9 +2761,9 @@ async function replyToMessage(event, text) {
       ? groupThreadReplyArgs(event.message_id, chunks[index], idempotencyKey)
       : [
         "im",
-        "+messages-reply",
-        "--message-id",
-        event.message_id,
+        ...(event.chat_wide_card && event.chat_type === "group"
+          ? ["+messages-send", "--chat-id", event.chat_id]
+          : ["+messages-reply", "--message-id", event.message_id]),
         "--text",
         chunks[index],
         "--as",
@@ -3541,7 +3547,9 @@ async function processEventBatch(events, options = {}) {
     const localImages = [...new Set(events.flatMap((event) => event.local_image_paths || []))];
     if (config.sessionCardsEnabled && (showProgress || canContinueSessionCard(events)) &&
         events.every(event => sessionCardScope(event) === sessionCardScope(primaryEvent))) {
-      progress = sessionCards.begin(events, sessionCardRoute(primaryEvent));
+      progress = sessionCards.begin(events, sessionCardRoute(primaryEvent), {
+        mention: primaryEvent.chat_type === "group" ? events.findLast(eventMentionsCurrentBot) : undefined,
+      });
     }
     response = await askCodex(setupEvent, setupContext, {
       onProgress: progress?.onProgress,
@@ -3859,6 +3867,10 @@ async function routeQueueKeyForEvent(event) {
       ? topicRoute.allowRegularChat && await ensureTopicChatRoute(event, topicRoute) === "group"
       : (await loadChatInfo(event))?.chat_mode !== "topic";
     if (ordinaryGroup) {
+      if (config.chatRoutes.get(event.chat_id)?.replyInThread === false) {
+        event.chat_wide_card = true;
+        return `chat:${event.chat_id}`;
+      }
       const { key } = findGroupThread(event, state.groupThreads[event.chat_id]);
       event.group_thread_key = key;
       event.lark_thread_id = key;

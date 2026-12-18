@@ -87,7 +87,7 @@ flowchart LR
 | 路由 | 入站身份 | 群消息是否需要 `@Bot` | Codex 任务 | 回复方式 |
 | --- | --- | --- | --- | --- |
 | `allowedChatIds` 普通群 | Bot 事件 | 开始讨论时需要 | 每个消息线程一个任务 | 在对应消息线程内回复 |
-| `chatRoutes` 固定路由 | Bot 事件 | 开始讨论时需要 | 配置中已有的任务 | 在对应消息线程内回复 |
+| `chatRoutes` 固定路由 | Bot 事件 | 群内直接回复模式下每次需要 @，默认仅开始讨论时需要 | 配置中已有的任务 | 默认回复到消息线程，可改为群内直接回复 |
 | `topicChatRoutes` 话题群或显式允许的普通群 | 已授权用户身份轮询用户及其他应用消息 | 不需要 | 默认每个话题/根消息/消息线程一个任务；`sessionScope: "chat"` 时整个群共享一个任务 | 默认网页授权，可按群关闭 |
 | 文档评论 | 飞书事件 | 取决于事件 | 顶层 `threadId` | 直接发送 |
 
@@ -142,11 +142,11 @@ lark-cli auth login --domain all
 chmod 600 "$HOME/Library/Application Support/lark-codex-gateway/config.json"
 ```
 
-插件随附的 MCP 配置使用 `user://lark-codex-gateway/config.json`，运行时映射到上表对应平台的私有路径。每次调用网关工具时，插件都会读取该路径，用于在网关未运行时启动服务。修改配置后，用 `restart` 重新加载。修改 `LARK_CODEX_GATEWAY_CONFIG` 或切换配置文件路径时，重新加载 Codex 插件。
+插件随附的 MCP 配置使用 `user://lark-codex-gateway/config.json`，运行时映射到上表对应平台的私有路径。工具只连接已运行的网关，插件初始化及工具调用均不会启动网关。修改配置后，用 `restart` 重新加载。修改 `LARK_CODEX_GATEWAY_CONFIG` 或切换配置文件路径时，重新加载 Codex 插件。
 
-### 4. 通过 Codex 启动
+### 4. 手动启动网关
 
-新建一个 Codex 任务并输入“查看当前飞书网关状态”。第一次调用 Plugin 的 MCP 工具时，Plugin 会启动本地网关。
+需要接收飞书消息时，在插件根目录执行 `node scripts/service.mjs start`。用 `node scripts/service.mjs status` 查看状态，用 `node scripts/service.mjs stop` 停止。
 
 打开 [http://127.0.0.1:47931](http://127.0.0.1:47931)，确认网关已连接且轮询正在运行。
 
@@ -172,9 +172,10 @@ codex plugin add lark-codex-gateway@lark-codex-gateway
 | `allowedChatIds` | 可以通过明确 Bot 事件进入网关的普通群。 |
 | `commandSenderIds` | 这些用户明确 `@Bot` 时，Codex 必须处理并回复。 |
 | `progressCardsForAllGroups` | 默认 `true`，为所有已获准的群开启进度卡片，不改变访问权限。 |
+| `compactCardChatIds` | 指定群使用简版卡片。各子话题沿用原会话，卡片在话题内显示进度或结果。展开 More 查看历史、会话 ID 和回复框。 |
 | `progressCardChatIds` | 额外开启卡片的会话 ID，默认留空。私聊仍须列出 ID。 |
-| `sessionCardsEnabled` | 默认 `true`，同一讨论复用会话卡。设为 `false` 可恢复每次请求单独发进度卡。 |
-| `chatRoutes` | 把普通群固定绑定到当前机器已有的 Codex 任务 UUID。 |
+| `sessionCardsEnabled` | 默认 `true`，同一讨论保留一张可回复的会话卡。设为 `false` 可恢复每次请求单独发进度卡。 |
+| `chatRoutes` | 把普通群固定绑定到已有的 Codex 任务 UUID。设置 `replyInThread: false` 后，机器人发送独立群消息，不引用提问或新建子话题。全群共用一张会话卡，默认显示执行进度或结果。展开 More 查看历史和会话 ID，在输入框按回车回复。 |
 | `topicChatRoutes` | 配置线程化轮询、普通群显式开关、项目 Skill、初始化提示词、回复授权策略和 `sessionScope`（默认 `thread`，可设为 `chat` 共享整个群的任务）。每个群可分别指定 `codexModel` 和 `codexReasoningEffort`，用于新任务和已有任务的下一轮请求。 |
 | `pollUserMessages` | 只为 `topicChatRoutes` 启用用户身份轮询；接收用户和其他应用消息，并排除网关 Bot 自己的消息。 |
 | `pollIntervalMs` | 话题群轮询间隔，默认 `5000` 毫秒。 |
@@ -183,13 +184,13 @@ codex plugin add lark-codex-gateway@lark-codex-gateway
 
 ### 任务进度卡片
 
-同一聊天、同一话题中的一个 Codex 会话共用一张卡。卡上显示会话 ID、当前动作或计划步序，以及最新一条消息的发言人、时间和内容。卡片撑满可用宽度，回复框和按钮同排。单人请求运行时，卡片还显示当前计划步骤名称和最近一条经过过滤的公开进度说明。两者不写入讨论记录，任务结束后从卡片移除。长消息展开后接着读，历史消息从新到旧显示，最多 7 条。聊天正文支持加粗和行内代码。接入方可通过 participants 数组传入 role 和 name，角色和姓名与标题同排显示，不触发提及通知。运行状态来自 Codex 原生事件，常规变化每 2 秒合并更新，提问和结束状态立即更新，无需额外调用模型。
+群里再次 @ 机器人时，网关回复这一批消息中最后一条 @，新卡片沿用同一讨论的会话和近期记录。收到并保存新卡片 ID 后，网关把旧卡片改为只读。简版群（`compactCardChatIds` 或 `replyInThread: false`）始终保留旧卡片，只移除回复入口。其他群在私有配置中显式设置 `recallReplacedSessionCards` 为 `true` 可改为自动撤回上一张卡片，撤回失败时仍尝试改为只读。卡片内回复、未再次 @ 的跟进和私聊继续原位更新。卡上显示会话 ID、当前动作或计划步序，以及最新一条消息的发言人、时间和内容。卡片撑满可用宽度，回复框和按钮同排。单人请求运行时，卡片还显示当前计划步骤名称和最近一条经过过滤的公开进度说明。两者不写入讨论记录，任务结束后从卡片移除。最新回复在卡片根节点完整展开，最多展示 5 个原生表格。历史消息默认折叠，按从新到旧显示最多 7 条，表格以带列名的文本显示。聊天正文支持加粗和行内代码。接入方可通过 participants 数组传入 role 和 name，角色和姓名与标题同排显示，不触发提及通知。运行状态来自 Codex 原生事件，常规变化每 2 秒合并更新，提问和结束状态立即更新，无需额外调用模型。
 
 若只为指定聊天启用卡片，将 `progressCardsForAllGroups` 设为 `false`，在 `progressCardChatIds` 列出会话 ID，然后重启网关。私聊必须明确列出 ID。允许同一 Bot 发送和更新共享卡片，并在飞书开发者后台「事件与回调 → 回调配置」启用长连接回调 `card.action.trigger`。网关复用现有订阅。
 
 - 私聊 Bot 或在群里明确 @Bot 可发起会话卡，后续获准的同话题消息可复用。跨话题合批、需审批的回复、轮询、文档评论和禁用回复的聊天不发会话卡。
 - 最近一次请求的发起人可以在卡片内回复。运行中用 `turn/steer` 追加，空闲时在原会话开启下一回合。绑定失效时不会另开会话。从聊天发起的请求优先在原会话卡展示完整答案。没有会话卡、卡片发送失败或答案超过卡片容量时才单独回复。
-- Codex 有问题时逐题展示，每题保留 5 分钟。敏感输入不上卡。仅当轮发起人可以停止任务。多人合批时不显示提问和停止按钮。
+- Codex 有问题时逐题展示，每题保留 5 分钟。敏感输入不上卡。默认仅当轮发起人可以停止任务。可在私有配置中设置 `groupCardAdmin`（`openId` 和显示名 `name`），允许指定账号在获准的群会话卡上回复、回答和停止任务。网关按 Open ID 校验操作人，保留原发起人和会话绑定，私聊不受影响。多人合批时不显示提问和停止按钮。
 
 请妥善保管 `state.json`。其中的 `sessionCards` 会保存路由、发送人标识、最多 8 条最近消息和用于去重的回调编号。绑定有效期为 14 天。网关重启时清理无效绑定，将未结束的回合标为中断，重试此前失败的卡片更新，不重复执行任务。健康检查返回 `sessionCardsEnabled` 和 `sessionCardCount`。
 

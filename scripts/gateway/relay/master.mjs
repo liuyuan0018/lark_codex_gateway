@@ -76,7 +76,8 @@ function project(raw) {
   return { header: {event_type, event_id, create_time}, event: {
     context: {open_chat_id: context.open_chat_id, open_message_id: context.open_message_id},
     operator: {open_id: operator?.open_id}, host,
-    action: {name: action?.name, tag: action?.tag, value: action?.value, form_value: action?.form_value},
+    action: {name: action?.name, tag: action?.tag, value: action?.value, form_value: action?.form_value,
+      input_value: action?.input_value},
   }};
 }
 

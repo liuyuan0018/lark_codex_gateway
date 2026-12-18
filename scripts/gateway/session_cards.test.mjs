@@ -21,7 +21,7 @@ const question = {
 };
 
 // Real renderer and per-session serialization, only the RPC and Feishu transports are fakes.
-function fixture({ records = {}, resume, questionMs = 1500, enqueue } = {}) {
+function fixture({ records = {}, resume, questionMs = 1500, enqueue, groupCardAdmin, recall, compactCardChatIds } = {}) {
   const queue = createKeyedQueue();
   const emitted = new EventEmitter();
   const f = {
@@ -29,6 +29,7 @@ function fixture({ records = {}, resume, questionMs = 1500, enqueue } = {}) {
     allowed: true, now: Date.UTC(2026, 11, 15, 6), nextId: Object.keys(records).length,
   };
   const cards = createSessionCards({
+    groupCardAdmin, recall, compactCardChatIds,
     records: () => records, now: () => f.now, allowed: () => f.allowed,
     intervalMs: 0, questionMs, onError: stage => f.errors.push(stage),
     async save() {
@@ -36,10 +37,10 @@ function fixture({ records = {}, resume, questionMs = 1500, enqueue } = {}) {
       if (f.saveGate) await f.saveGate;
       f.snapshot = structuredClone(records);
     },
-    async send({ messageId, card }) {
+    async send({ messageId, card, event }) {
       if (f.failSend) throw new Error("private send error");
       const id = messageId || "om_card" + ++f.nextId;
-      f.calls.push({ messageId, id, card });
+      f.calls.push({ messageId, id, card, parent: event?.message_id });
       emitted.emit("patch");
       return { message_id: id };
     },
@@ -82,6 +83,48 @@ function fixture({ records = {}, resume, questionMs = 1500, enqueue } = {}) {
   });
 }
 
+test("More input checks card key, requester, length and event deduplication", async () => {
+  const f = fixture();
+  const run = await f.start({ ...route, chat_wide_card: true });
+  const input = { tag: "input", value: { reply: f.records.om_card1.key }, input_value: "继续" };
+  assert.equal(await f.handleAction(f.click({ ...input, value: { reply: "old" } })), false);
+  assert.equal(await f.handleAction(f.click(input, { ...route, sender_id: "ou_other" })), false);
+  assert.equal(await f.handleAction(f.click({ ...input, input_value: "字".repeat(301) })), false);
+  const click = f.click(input);
+  assert.equal(await f.handleAction(click), true);
+  assert.equal(await f.handleAction(click), false);
+  assert.deepEqual(f.steers, ["继续"]);
+  await run.finish("completed", "完成");
+});
+
+test("group card admin uses their own identity without replacing the requester", async () => {
+  const groupCardAdmin = { openId: "ou_admin", name: "管理员" };
+  const admin = { ...route, sender_id: groupCardAdmin.openId };
+  const f = fixture({ groupCardAdmin });
+  const run = await f.start();
+  const reply = typed(f.button("回复"), "继续");
+  assert.equal(await f.handleAction(f.click(reply, { ...admin, chat_id: "oc_wrong" })), false);
+  assert.equal(await f.handleAction(f.click(reply, admin)), true);
+  assert.match(f.steers[0], /ou_admin.*"管理员"\n继续/);
+  const answer = run.onUserInput(question, new AbortController().signal);
+  await settle();
+  assert.equal(await f.handleAction(f.click({name:f.button("范围").name}, admin)), true);
+  await answer;
+  assert.equal(f.records.om_card1.messages.at(-1).senderId, admin.sender_id);
+  const value = f.button("停止任务").behaviors[0].value;
+  assert.equal(await f.handleAction(f.click({value}, admin)), true);
+  await run.finish("stopped");
+  const click = f.click(reply, admin);
+  assert.equal(await f.handleAction(click), true);
+  assert.equal(await f.handleAction(click), false);
+  assert.equal(f.resumed[0].sender_id, admin.sender_id);
+  assert.equal(f.records.om_card1.route.sender_id, route.sender_id);
+  assert.equal(await f.handleAction(f.click(reply)), true);
+  const g = fixture({ groupCardAdmin });
+  await g.start({ ...route, chat_type: "p2p" });
+  assert.equal(await g.handleAction(g.click(typed(g.button("回复"), "继续"), admin)), false);
+});
+
 test("a reply during the final card write queues a new turn instead of steering a closed turn", async () => {
   const f = fixture();
   const run = await f.start();
@@ -117,9 +160,8 @@ test("a long chat answer stays complete on the same card without a text reply", 
   assert.deepEqual(await run.deliver(answer, () => assert.fail("duplicate")), ["om_card1"]);
   assert.equal(f.calls.at(-1).messageId, "om_card1");
   const blocks = f.calls.at(-1).card.body.elements;
-  const more = blocks.findIndex(el => el.header?.title.content === "继续阅读");
-  assert.ok(more > 0);
-  assert.equal(blocks[more - 1].content.split("</font>　")[1] + blocks[more].elements[0].text.content, answer);
+  assert.ok(blocks.some(el => el.text?.content.endsWith(answer)));
+  assert.ok(!blocks.some(el => el.header?.title.content === "继续阅读"));
 });
 
 test("failed and oversized card deliveries fall back once and recovery shows only a notice", async () => {
@@ -198,6 +240,80 @@ test("one card shows both speakers, updates in place, and isolates audiences and
     assert.doesNotMatch(f.text(), /修好了/);
   }
   assert.equal(Object.keys(f.records).length, 4);
+});
+
+test("move to the latest mention only after recording the replacement, keep history and reject old actions", async () => {
+  const recalled = [];
+  const f = fixture({ recall: async ({messageId}) => {
+    assert.equal(f.snapshot.om_card2.id, "om_card2");
+    recalled.push(messageId);
+  }});
+  await (await f.start(route, [source], {}, {mention:source})).finish("completed", "旧答案");
+  const stale = f.click(typed(f.button("回复"), "旧操作"));
+  const mention = {...source, message_id:"om_new", event_id:"ev_new", content:"新问题"};
+  const follow = {...source, message_id:"om_follow", content:"补充"};
+  const run = await f.start(route, [mention, follow], {}, {mention});
+  await run.finish("completed", "新答案");
+  assert.deepEqual(f.calls.filter(c=>!c.messageId).map(c=>c.parent), ["om_source","om_new"]);
+  assert.deepEqual(recalled, ["om_card1"]);
+  assert.match(f.text(), /新答案.*旧答案/);
+  assert.equal(await f.handleAction(stale), false);
+  assert.equal(await f.handleAction(f.click(typed(f.button("回复"), "继续"),route,"om_card2")), true);
+  await (await f.start(route,[follow])).finish("completed");
+  assert.deepEqual(Object.keys(f.records), ["om_card2"]);
+  assert.equal(f.calls.filter(c=>!c.messageId).length, 2);
+});
+
+test("standalone group cards keep earlier results read-only even when thread recalls are enabled", async () => {
+  const recalled = [];
+  const f = fixture({ recall: async ({ messageId }) => recalled.push(messageId) });
+  const group = { ...route, chat_wide_card: true, group_thread_key: "" };
+  await (await f.start(group, [source], {}, { mention: source })).finish("completed", "旧答案");
+  const stale = f.click({ tag: "input", value: { reply: f.records.om_card1.key }, input_value: "继续" });
+  const mention = { ...source, message_id: "om_next", event_id: "ev_next", content: "新问题" };
+  await (await f.start(group, [mention], {}, { mention })).finish("completed", "新答案");
+  assert.deepEqual(recalled, []);
+  const old = f.calls.filter(c => c.id === "om_card1").at(-1);
+  assert.equal(old.messageId, "om_card1");
+  assert.match(JSON.stringify(old.card), /旧答案/);
+  assert.doesNotMatch(JSON.stringify(old.card), /"input"|新答案|请在最新/);
+  assert.equal(await f.handleAction(stale), false);
+  assert.deepEqual(Object.keys(f.records), ["om_card2"]);
+  assert.match(f.text(), /新答案/);
+  assert.match(f.text(), /"input"/);
+});
+
+test("compact threads keep separate histories and leave replaced results read-only", async () => {
+  const recalled = [];
+  const f = fixture({ compactCardChatIds: new Set([route.chat_id]), recall: async x => recalled.push(x) });
+  await (await f.start(route, [source], {}, { mention: source })).finish("completed", "第一条");
+  const other = { ...route, group_thread_key: "om_other" };
+  await (await f.start(other, [{ ...source, ...other, content: "另一个讨论" }])).finish("completed", "第二条");
+  assert.doesNotMatch(f.text(), /第一条/);
+  const mention = { ...source, message_id: "om_next", event_id: "ev_next" };
+  await (await f.start(route, [mention], {}, { mention })).finish("completed", "第三条");
+  assert.deepEqual(recalled, []);
+  assert.deepEqual(Object.keys(f.records), ["om_card2", "om_card3"]);
+  assert.doesNotMatch(JSON.stringify(f.calls.filter(c => c.id === "om_card1").at(-1).card), /"input"/);
+  assert.match(f.text(), /第一条/);
+  assert.doesNotMatch(f.text(), /第二条/);
+});
+
+test("failed replacement keeps the original, failed recall removes its input only", async () => {
+  const f = fixture({ recall: async () => { throw Error("expired"); } });
+  await (await f.start()).finish("completed", "旧答案");
+  const mention = {...source, message_id:"om_new", event_id:"ev_new"};
+  f.failSend = true;
+  await (await f.start(route,[mention],{}, {mention})).finish("completed");
+  assert.ok(f.owns("om_card1") && !f.records.om_card1.retired);
+  assert.ok(!f.errors.includes("recall"));
+  f.failSend = false;
+  await (await f.start(route,[mention],{}, {mention})).finish("completed");
+  assert.ok(f.errors.includes("recall"));
+  const old = JSON.stringify(f.calls.filter(c=>c.id==="om_card1").at(-1).card);
+  assert.match(old, /旧答案/);
+  assert.doesNotMatch(old, /reply_text/);
+  assert.equal(f.owns("om_card1"),false);
 });
 
 test("direct chat replies with a native thread ID still update the original card", async () => {

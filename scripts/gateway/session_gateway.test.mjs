@@ -23,7 +23,8 @@ function api() {
   if (body.msg_type === "text") {
     throw new Error("Unexpected standalone thread reply");
   }
-  fs.appendFileSync("cards", JSON.stringify({method:process.argv[2], card:JSON.parse(body.content)})+"\n");
+  fs.appendFileSync("cards", JSON.stringify({method:process.argv[2], path:process.argv[3], target:body.receive_id,
+    inThread:body.reply_in_thread, card:JSON.parse(body.content)})+"\n");
   console.log(JSON.stringify({data:{message_id:"om_bound"}}));
 }
 async function event() {
@@ -52,10 +53,12 @@ async function event() {
     const flatten = node => [node, ...(node.elements ?? node.columns ?? []).flatMap(flatten)];
     const buttons = card.body.elements.filter(x=>x.tag==="form").flatMap(flatten).filter(i=>i.tag==="button");
     const answer = buttons.find(b=>b.name.startsWith("ask_"));
-    const reply = buttons.find(b=>b.name.startsWith("reply_"));
+    const reply = buttons.find(b=>b.name.startsWith("reply_")) ||
+      flatten(card.body).find(node=>node.tag==="input" && node.behaviors?.[0].value.reply);
     const send = (name,text)=>emit({header:{event_type:"card.action.trigger",event_id:"callback"+step},
-      event:{host:"im_message",operator:{open_id:"ou_alice"},context:{open_message_id:"om_bound",open_chat_id:"oc_card"},
-      action:{tag:"button",name,form_value:{reply_text:text}}}});
+      event:{host:"im_message",operator:{open_id:step===3 && process.env.FIXTURE_CHAT_TYPE==="group" ? "ou_other" : "ou_alice"},context:{open_message_id:"om_bound",open_chat_id:"oc_card"},
+      action:text && reply.tag==="input" ? {tag:"input",value:reply.behaviors[0].value,input_value:text}
+        : {tag:"button",name,form_value:{reply_text:text}}}});
     if(step===0 && answer){step++;send(answer.name,"");}
     else if(step===1 && !answer && state.sessionCards.om_bound.status==="running"){step++;send(reply.name,"也看详情");}
     else if(step===2 && state.sessionCards.om_bound.status==="completed"){step++;send(reply.name,"继续");clearInterval(poll);}
@@ -94,7 +97,15 @@ if (process.env.npm_lifecycle_event === "test:relay" || process.env.TEST_GATEWAY
   });
 }
 
-async function exerciseSession(t, chatType, relay = false) {
+test("a fixed group can reply in the chat without creating a subtopic", async t => {
+  await exerciseSession(t, "group", false, false);
+});
+
+test("compact group card stays in its thread across steering and idle replies", async t => {
+  await exerciseSession(t, "group", false, true, true);
+});
+
+async function exerciseSession(t, chatType, relay = false, replyInThread = undefined, compact = false) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "session-card-e2e-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const server = net.createServer();
@@ -105,9 +116,11 @@ async function exerciseSession(t, chatType, relay = false) {
   const configPath = path.join(dir, "config.json");
   const raw = { codexWorkdir: dir, stateDir: dir, dashboardPort: port,
     codexCliCommand: process.execPath, codexModel: "test-model", codexReasoningEffort: "medium",
-    chatRoutes: [{ chatId: "oc_card", threadId }], acceptGroupMessages: true,
+    chatRoutes: [{ chatId: "oc_card", threadId, replyInThread }], acceptGroupMessages: true,
     allowedSenderIds: chatType === "group" ? ["ou_other"] : ["ou_alice"],
+    groupCardAdmin: { openId:"ou_other", name:"小李" },
     chatMentionSenderIds: { oc_card: ["ou_alice"] },
+    compactCardChatIds: compact ? ["oc_card"] : [],
     progressCardsForAllGroups: false, progressCardChatIds: ["oc_card"],
     sessionCardsEnabled:true, codexTimeoutMs: 6000 };
   await writeFile(configPath, JSON.stringify(raw));
@@ -165,12 +178,27 @@ async function exerciseSession(t, chatType, relay = false) {
   assert.equal(calls.find(c=>c.method==="turn/steer").params.expectedTurnId, "t1");
   const saved = JSON.parse(await readFile(path.join(dir,"state.json"),"utf8")).sessionCards.om_bound;
   assert.equal(saved.status, "completed");
+  if (compact) {
+    assert.match(JSON.stringify(cards.at(-1).card), /"More"/i);
+    assert.doesNotMatch(JSON.stringify(cards.at(-1).card), /本轮已完成/);
+  }
   assert.equal(saved.route.sender_type, "user");
-  if (chatType === "group") assert.equal(saved.route.group_thread_key, "om_abc");
+  if (chatType === "group") {
+    assert.equal(saved.route.group_thread_key, replyInThread === false ? undefined : "om_abc");
+    assert.equal(cards.find(c => c.method === "POST").inThread, replyInThread === false ? undefined : true);
+    assert.equal(Boolean(saved.route.chat_wide_card), replyInThread === false);
+    if (replyInThread === false) {
+      const sent = cards.find(c => c.method === "POST");
+      assert.equal(sent.path, "/open-apis/im/v1/messages");
+      assert.equal(sent.target, "oc_card");
+      assert.ok(cards.every(c => !c.path.endsWith("/reply")));
+    }
+  }
   const lastTurn = calls.filter(c => c.method === "turn/start").at(-1);
-  assert.match(JSON.stringify(lastTurn), /ou_alice.*小王.*oc_card/);
+  assert.match(JSON.stringify(lastTurn), chatType === "group" ? /ou_other.*小李.*oc_card/ : /ou_alice.*小王.*oc_card/);
+  assert.equal(saved.route.sender_id, "ou_alice");
   assert.deepEqual(saved.messages.map(({author,text})=>[author,text]), [
     ["小王","请看列表"],["Codex","先看什么？"],["小王","列表"],["小王","也看详情"],
-    ["Codex","已处理 t1"],["小王","继续"],["Codex","已处理 t2"],
+    ["Codex","已处理 t1"],[chatType === "group" ? "小李" : "小王","继续"],["Codex","已处理 t2"],
   ]);
 }

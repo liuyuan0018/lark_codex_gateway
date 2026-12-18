@@ -9,7 +9,7 @@ const messageId = /^om_[A-Za-z0-9]+$/;
 const clock = ms => new Date(ms).toTimeString().slice(0, 5);
 const activityStates = new Set(["running", "stopping", "delivering", "preparing"]);
 function scope(e) {
-  const topic = e.chat_type === "p2p" ? "" : e.group_thread_key || e.lark_thread_id ||
+  const topic = e.chat_type === "p2p" || e.chat_wide_card ? "" : e.group_thread_key || e.lark_thread_id ||
     e.native_thread_id || e.current_message?.thread_id || e.root_message_id || e.message_id || "";
   return JSON.stringify([e.chat_id, topic, e.codex_thread_id]);
 }
@@ -30,33 +30,59 @@ function append(record, text, senderId, name, at, limit = 1200) {
 
 // The controller stores a bounded transcript, never a pending RPC, token or raw event.
 // A chat/topic is an audience boundary even when two routes point to the same thread.
-export function createSessionCards({ records, save, send, allowed, resume, enqueue,
-  onError, now = Date.now, intervalMs = 2000, questionMs = 300000 }) {
+export function createSessionCards({ records, save, send, allowed, resume, enqueue, groupCardAdmin, recall,
+  compactCardChatIds = new Set(), onError, now = Date.now, intervalMs = 2000, questionMs = 300000 }) {
   const live = new Map();
   const writes = createKeyedQueue();
   const valid = r => r?.route?.codex_thread_id && Number.isFinite(r.startedAt) && r.startedAt + ttl > now();
-  const lookup = route => Object.values(records()).find(r => valid(r) && scope(r.route) === scope(route));
+  const lookup = route => Object.values(records()).find(r => !r.retired && valid(r) && scope(r.route) === scope(route));
   const persist = () => save().catch(() => { onError("persist"); return false; });
 
-  async function publish(r, view, event) {
+  const compact = route => route.chat_wide_card === true ||
+    (route.chat_type === "group" && compactCardChatIds.has(route.chat_id));
+
+  async function retire(previous) {
+    if (recall && !compact(previous.route)) {
+      try {
+        await recall({ messageId: previous.id });
+        delete records()[previous.id];
+        await persist();
+        return;
+      } catch {
+        onError("recall");
+      }
+    }
+    await publish(previous, {});
+  }
+
+  async function publish(r, view, event, previous) {
     const creating = !r.id;
     try {
       const result = await send({ event, messageId: r.id, card: buildSessionCard({
-        ...r, ...view, threadId: r.route.codex_thread_id,
+        ...r, ...view, compact: compact(r.route), threadId: r.route.codex_thread_id,
       }) });
       if (creating) {
         if (!messageId.test(result?.message_id)) throw new Error("Missing receipt");
         r.id = result.message_id;
         records()[r.id] = r;
+        if (previous && previous.id !== r.id && records()[previous.id] === previous) {
+          previous.retired = true;
+          previous.dirty = true;
+        }
       }
       r.dirty = false;
+      if (r.retired) delete records()[r.id];
       return true;
     } catch {
       r.dirty = true;
       onError(creating ? "create" : "update");
       return false;
     } finally {
-      if (r.id) await persist();
+      if (r.id) {
+        const saved = await persist();
+        // Keep the old card until the new receipt is on disk.
+        if (creating && previous?.retired && saved !== false) await retire(previous);
+      }
     }
   }
 
@@ -80,9 +106,10 @@ export function createSessionCards({ records, save, send, allowed, resume, enque
   }
 
   function begin(events, route, extras = {}) {
-    const source = events.at(-1);
+    const mention = extras.mention;
+    const source = mention || events.at(-1);
     const singleOwner = events.every(e => e.sender_id === source.sender_id);
-    let r, turn, question, timer, revision = 0, nextAt = 0;
+    let r, previous, turn, question, timer, revision = 0, nextAt = 0;
     let view = {}, ended = false, closed = false;
     const pendingSteers = new Set();
     function flush() {
@@ -92,7 +119,7 @@ export function createSessionCards({ records, save, send, allowed, resume, enque
       const version = ++revision;
       return writes.enqueue(scope(r.route), async () => {
         if (version !== revision) return false;
-        return publish(r, view, source);
+        return publish(r, view, source, previous);
       });
     }
     function update(fields) {
@@ -108,7 +135,12 @@ export function createSessionCards({ records, save, send, allowed, resume, enque
       if (change.type === "started") {
         if (turn || !change.threadId || !change.turnId) return;
         const bound = { ...route, codex_thread_id: change.threadId };
-        r = lookup(bound) || { key: makeKey(), startedAt: now(), messages: [], seen: [] };
+        const existing = lookup(bound);
+        const anchor = existing?.anchorId || (existing?.route.mentioned && existing.route.message_id);
+        if (existing && mention?.message_id && mention.message_id !== anchor) previous = existing;
+        r = existing && !previous ? existing : { key: makeKey(), startedAt: now(),
+          messages: previous?.messages.slice() || [], seen: [] };
+        if (mention?.message_id || anchor) r.anchorId = mention?.message_id || anchor;
         Object.assign(r, { route: bound, status: "running", time: clock(now()),
           title: extras.title || route.codex_thread_title || "Codex 会话",
           summary: extras.summary, diffUrl: extras.diffUrl,
@@ -151,10 +183,11 @@ export function createSessionCards({ records, save, send, allowed, resume, enque
       r.time = clock(now());
       try {
         if (!await flush()) return null;
-        const value = await answer;
-        if (!value || signal.aborted || ended || closed) return null;
+        const result = await answer;
+        if (!result || signal.aborted || ended || closed) return null;
+        const { value, actor } = result;
         append(r, q.question, "", "Codex", now());
-        append(r, value, r.route.sender_id, r.route.sender_name, now());
+        append(r, value, actor.sender_id, actor.sender_name, now());
         return value;
       } finally {
         clearTimeout(deadline);
@@ -180,7 +213,7 @@ export function createSessionCards({ records, save, send, allowed, resume, enque
       return answers;
     }
 
-    async function action(a, text) {
+    async function action(a, text, actor) {
       if (closed || ended || r.status !== "running") return false;
       if (a.value?.action === "stop_codex_turn") {
         if (!view.stopToken || a.value.token !== view.stopToken || !turn.interrupt) return false;
@@ -207,13 +240,15 @@ export function createSessionCards({ records, save, send, allowed, resume, enque
         }
         if (!value) return false;
         question.used = true;
-        question.settle(value);
+        question.settle({ value, actor });
         return true;
       }
       if (!text || !turn.steer) return false;
-      const work = turn.steer(text).then(ok => {
+      const input = actor.sender_id === r.route.sender_id ? text :
+        "群会话卡追加消息，发送人 " + actor.sender_id + "，显示名 " + JSON.stringify(actor.sender_name) + "\n" + text;
+      const work = turn.steer(input).then(ok => {
         if (ok) {
-          append(r, text, r.route.sender_id, r.route.sender_name, now());
+          append(r, text, actor.sender_id, actor.sender_name, now());
           if (!closed && !ended) void flush();
         }
         return ok;
@@ -262,9 +297,12 @@ export function createSessionCards({ records, save, send, allowed, resume, enque
     return { onProgress, onUserInput, delivering, finish, deliver };
   }
 
-  function formText(action, field) {
-    const value = action.form_value?.[field];
+  function replyText(value) {
     return typeof value === "string" && value.trim() && Array.from(value).length <= 300 ? value.trim() : "";
+  }
+
+  function formText(action, field) {
+    return replyText(action.form_value?.[field]);
   }
 
   async function handleAction(raw) {
@@ -272,29 +310,39 @@ export function createSessionCards({ records, save, send, allowed, resume, enque
     const id = context?.open_message_id;
     const eventId = raw?.header?.event_id;
     if (raw?.header?.event_type !== "card.action.trigger" || !messageId.test(id) ||
-        typeof eventId !== "string" || !eventId || eventId.length > 256 || action?.tag !== "button" ||
+        typeof eventId !== "string" || !eventId || eventId.length > 256 || !["button", "input"].includes(action?.tag) ||
         (host && host !== "im_message")) return false;
     const r = records()[id];
-    if (!valid(r) || r.id !== id || context.open_chat_id !== r.route.chat_id ||
+    if (!valid(r) || r.retired || r.id !== id || context.open_chat_id !== r.route.chat_id ||
         !/^ou_[\w-]+$/.test(operator?.open_id) || (action.name != null && typeof action.name !== "string") ||
-        operator?.open_id !== r.route.sender_id || r.seen.includes(eventId)) return false;
+        r.seen.includes(eventId)) return false;
     const original = r.route;
+    const owner = operator.open_id === original.sender_id;
+    if (!owner && (original.chat_type !== "group" || operator.open_id !== groupCardAdmin?.openId)) return false;
+    // Keep the card bound to the requester, but attribute input to the actual operator.
+    const actor = owner ? original : { ...original, sender_id: operator.open_id, sender_name: groupCardAdmin.name };
     const current = live.get(scope(original));
-    if (!allowed(original, current?.initialThread)) return false;
-    const text = action.name === "reply_" + r.key ? formText(action, "reply_text") : "";
+    const permitted = () => allowed(original, current?.initialThread) && (owner || allowed(actor, current?.initialThread));
+    if (!permitted()) return false;
+    let text = action.name === "reply_" + r.key ? formText(action, "reply_text") : "";
+    if (action.tag === "input") {
+      if (!compact(original) || action.value?.reply !== r.key) return false;
+      text = replyText(action.input_value);
+      if (!text) return false;
+    }
     if (!text && !action.name?.startsWith("ask_") && action.value?.action !== "stop_codex_turn") return false;
     r.seen = [...r.seen.slice(-127), eventId];
     if (await persist() === false || records()[id] !== r || r.route.sender_id !== original.sender_id ||
-        scope(r.route) !== scope(original) || !allowed(original, current?.initialThread)) return false;
+        scope(r.route) !== scope(original) || !permitted()) return false;
     if (current) {
       if (current.record !== r || live.get(scope(r.route)) !== current) return false;
-      return current.action(action, text);
+      return current.action(action.tag === "input" ? {} : action, text, actor);
     }
     if (!text || activityStates.has(r.status)) return false;
     return enqueue(original.codex_thread_id, async () => {
       if (records()[id] !== r || !valid(r) || scope(r.route) !== scope(original) ||
-          r.route.sender_id !== original.sender_id || !allowed(original) || live.has(scope(original))) return false;
-      const event = { ...original, event_id: eventId, content: text, from_session_card: true };
+          r.route.sender_id !== original.sender_id || !permitted() || live.has(scope(original))) return false;
+      const event = { ...actor, event_id: eventId, content: text, from_session_card: true };
       const run = begin([event], original, r);
       try {
         const reply = await resume(event, run);

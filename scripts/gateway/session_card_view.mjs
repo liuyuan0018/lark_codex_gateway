@@ -66,7 +66,7 @@ function titleRow(title, diffUrl, participants) {
   }, "98px");
 }
 
-function statusRow({ status, time, question, plan, activity }) {
+function statusRow({ status, time, question, plan, activity, retired, stopToken }) {
   let [label, color] = Object.hasOwn(states, status) ? states[status] : states.interrupted;
   if (question && question.isBlocking !== false) {
     [label, color] = ["等你回答", "orange"];
@@ -75,8 +75,17 @@ function statusRow({ status, time, question, plan, activity }) {
     const detail = current >= 0 ? "第 " + (current + 1) + "/" + plan.length + " 步" : text(activity, 24, true);
     if (detail) label += " · " + detail;
   }
-  const state = line("●  " + label, { text_color: color, text_size: "notation" });
   const timestamp = clock(time);
+  const canStop = !retired && status === "running" && typeof stopToken === "string" && stopToken.trim();
+  if (canStop && timestamp) label += "　" + timestamp;
+  const state = line("●  " + label, { text_color: color, text_size: "notation" });
+  if (canStop) {
+    return columns(state, {
+      tag: "button", type: "danger", size: "small", width: "fill", text: plain("停止任务"),
+      hover_tips: plain("停止当前任务"),
+      behaviors: [{ type: "callback", value: { action: "stop_codex_turn", token: stopToken } }],
+    }, "88px");
+  }
   return timestamp ? columns(state, line(timestamp, {
     text_size: "notation", text_color: "grey", text_align: "right",
   }), "46px") : state;
@@ -101,7 +110,7 @@ function authorLine({ author, senderId, time }, peers) {
   };
 }
 
-// Use the same tokens for preview boundaries and rendering.
+// Only allow these inline styles in Codex replies.
 const inline = /(?<!`)`([^`\n]+)`(?!`)|\*\*([^*\n]+)\*\*|(?<!!)\[([^\[\]\n`]+)\]\((https?:\/\/[^\s()<>\\"'`]+)\)/giu;
 function literal(value) {
   return value.replace(/[&<>`*~_\[\]\\|!#@]/gu, c => "&#" + c.codePointAt(0) + ";");
@@ -134,30 +143,87 @@ function fold(title, elements) {
     header: {
       title: plain(title), width: "fill", vertical_align: "center",
       icon: { tag: "standard_icon", token: "down-small-ccm_outlined", color: "grey" },
-      icon_position: "right", icon_expanded_angle: 180,
+      icon_position: title === "More" ? "follow_text" : "right", icon_expanded_angle: 180,
     },
     elements,
   };
 }
 
-function splitReply(body) {
-  const prefix = Array.from(body).slice(0, 120).join("");
-  if (prefix === body && body.split("\n").length <= 3) return [body];
-  let end = prefix.indexOf("\n");
-  if (end < 0) {
-    const stop = prefix.lastIndexOf("。");
-    end = stop >= 60 ? stop + 1 : prefix.length;
-  }
-  for (const match of body.matchAll(inline)) {
-    if (match.index < end && end < match.index + match[0].length) {
-      end = match.index || match[0].length;
-      break;
-    }
-  }
-  return [body.slice(0, end), body.slice(end).replace(/^\n/, "")];
+function nativeTable(headers, divider, rows) {
+  const columns = headers.map((display_name, i) => {
+    const align = divider[i].endsWith(":") ? (divider[i].startsWith(":") ? "center" : "right") : "left";
+    const rich = rows.some(row => /\]\(|`|\*\*/u.test(row[i]));
+    return { name: "c" + i, display_name, horizontal_align: align,
+      data_type: rich ? "markdown" : "text", width: "auto" };
+  });
+  const data = rows.map(row => Object.fromEntries(columns.map(({ name, data_type }, i) => {
+    const value = data_type === "markdown" ? chatLine(row[i], "", true).content : row[i];
+    return [name, value];
+  })));
+  // chatLine rejects unsafe markup or invalid links. Never put rejected text into a markdown cell.
+  if (data.some(row => Object.values(row).includes(undefined))) return null;
+  return { tag: "table", page_size: 10, row_height: "auto", columns, rows: data };
 }
 
-function discussion(messages, limit, completed) {
+// Only root elements can be tables. Folded history keeps the labelled text version.
+function formatReply(body, root) {
+  if (/[<>]|```/u.test(body)) return [body];
+  const parts = [];
+  let tables = 0;
+  function flush() {
+    const formatted = result.join("\n").trim();
+    if (formatted) parts.push(formatted);
+    result.length = 0;
+  }
+  const lines = body.split("\n");
+  const cells = s => s.trim().slice(1, -1).split("|").map(cell => cell.trim());
+  const tableLine = s => /^\s*\|.+\|\s*$/u.test(s) && !s.includes("\\|");
+  const result = [];
+  const bold = s => /[*`\[]/u.test(s) ? s : "**" + s + "**";
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const heading = line.match(/^#{1,6}\s+(.+)$/u);
+    if (heading) {
+      result.push("", bold(heading[1]), "");
+    } else if (tableLine(line) && tableLine(lines[i + 1] || "")) {
+      const headers = cells(line);
+      const divider = cells(lines[i + 1]);
+      if (headers.length < 2 || headers.length !== divider.length || !headers.every(s => s && s.length <= 80) ||
+          !divider.every(cell => /^:?-+:?$/u.test(cell))) {
+        result.push(line);
+        continue;
+      }
+      const rows = [];
+      let j = i + 2;
+      while (j < lines.length && tableLine(lines[j])) {
+        const row = cells(lines[j]);
+        if (row.length !== headers.length) break;
+        rows.push(row);
+        j++;
+      }
+      if (!rows.length) result.push(line);
+      else {
+        const table = root && tables < 5 && headers.length <= 50 && nativeTable(headers, divider, rows);
+        if (table) {
+          flush();
+          parts.push(table);
+          tables++;
+        } else {
+          result.push("", bold(headers[0]), ...rows.map(row => row[0] + "　" +
+            row.slice(1).map((value, n) => headers[n + 1] + "：" + value).join("　")), "");
+        }
+        i = j - 1;
+      }
+    } else {
+      result.push(line.replace(/^(\s*)[-*+]\s+/u, "$1• "));
+    }
+  }
+  flush();
+  const bytes = parts.reduce((n, part) => n + (typeof part === "string" ? Buffer.byteLength(part) : 0), 0);
+  return bytes <= Math.max(6000, Buffer.byteLength(body) * 2) ? parts : [body];
+}
+
+function discussion(messages, limit, completed, more) {
   const recent = [];
   if (Array.isArray(messages)) {
     for (let i = messages.length - 1; i >= 0 && recent.length < 8; i--) {
@@ -167,23 +233,43 @@ function discussion(messages, limit, completed) {
       const finalAnswer = completed && i === messages.length - 1 && allowLinks;
       const body = text(entry?.text, finalAnswer ? 6000 : recent.length < 3 ? limit : Math.min(limit, 300));
       if (!body) continue;
-      const compact = body.includes("```") ? body : body.replace(/\n[ \t]*\n(?:[ \t]*\n)*/g, "\n");
+      const compact = allowLinks || body.includes("```") ? body : body.replace(/\n[ \t]*\n(?:[ \t]*\n)*/g, "\n");
       const senderId = typeof entry.senderId === "string" && /^ou_[a-zA-Z0-9_-]{1,64}$/.test(entry.senderId)
         ? entry.senderId : "";
       recent.unshift({ author: text(entry.author, 72, true), senderId, time: clock(entry.time), body: compact, allowLinks });
     }
   }
-  if (!recent.length) return [];
-  function row(message, body = message.body) {
-    const author = authorLine(message, recent);
-    return author.tag === "markdown" ? [author, chatLine(body)] : [chatLine(body, author.text.content, message.allowLinks)];
+  if (!recent.length) return more?.length ? [fold("More", more)] : [];
+  let extraBlocks = 30;
+  function blocks(body, author) {
+    if (/[<>]|```/u.test(body)) return [chatLine(body, author, true)];
+    const parts = body.replace(/^\n+/u, "").split(/\n(?:[ \t]*\n)+/u);
+    if (parts.length > extraBlocks + 1) return [chatLine(body, author, true)];
+    extraBlocks -= parts.length - 1;
+    return parts.map((part, i) => chatLine(part, i ? "" : author, true));
   }
-  const latest = recent.at(-1);
-  const [preview, rest] = splitReply(latest.body);
-  const elements = row(latest, preview);
-  if (rest) elements.push(fold("继续阅读", [chatLine(rest, "", latest.allowLinks)]));
+  function row(message, root = false) {
+    const author = authorLine(message, recent);
+    if (author.tag === "markdown") return [author, chatLine(message.body)];
+    const label = root && more ? "" : author.text.content;
+    if (!message.allowLinks) return [chatLine(message.body, label)];
+    const parts = formatReply(message.body, root);
+    const elements = typeof parts[0] === "string" || !label ? [] : [author];
+    for (const part of parts) {
+      if (typeof part === "string") elements.push(...blocks(part, elements.length ? "" : label));
+      else elements.push(part);
+    }
+    return elements;
+  }
+  const showLatest = !more || (completed && recent.at(-1).allowLinks);
+  const elements = showLatest ? row(recent.at(-1), true) : [];
   // Reverse only the display copy. Delivery, deduplication and sender labels use journal order.
-  const older = recent.slice(0, -1).reverse();
+  const older = recent.slice(0, showLatest ? -1 : recent.length).reverse();
+  if (more) {
+    if (older.length) more.push(caption("更早的 " + older.length + " 条消息"), ...older.flatMap(message => row(message)));
+    if (more.length) elements.push(fold("More", more));
+    return elements;
+  }
   if (older.length) elements.push(fold("更早的 " + older.length + " 条消息", older.flatMap(message => row(message))));
   return elements;
 }
@@ -228,40 +314,44 @@ export function buildSessionCard(view) {
   const id = key(view.key);
   const title = text(view.title, 72, true) || "Codex 会话";
   const summary = text(view.summary, 240);
-  const top = [titleRow(title, view.diffUrl, view.participants), statusRow(view)];
+  const compact = view.compact ?? (view.route?.chat_wide_card === true);
+  const top = compact ? [] : [titleRow(title, view.diffUrl, view.participants)];
+  if (!compact || view.status !== "completed" || view.question) top.push(statusRow(view));
   if (view.status === "running" && !view.question) {
     const step = text(view.currentStep, 72, true);
     const note = text(view.progressNote, 180, true);
     if (step) top.push(line("当前步骤 · " + step));
     if (note && note !== step) top.push(line(note));
   }
-  if (summary) top.push(line(summary));
+  if (summary && !compact) top.push(line(summary));
   const bottom = [];
-  if (view.question) bottom.push(questionForm(view.question));
-  bottom.push({
+  if (view.retired && !compact) bottom.push(caption("请在最新一条 @ 机器人的消息下方回复。"));
+  if (!view.retired && view.question) bottom.push(questionForm(view.question));
+  if (!view.retired && !compact) bottom.push({
     tag: "form", name: "discussion_" + id, direction: "vertical",
     elements: [columns(
       input("reply_text", "说说你的想法…", true, false),
       submit("reply_" + id, "回复", "primary_filled"), "64px",
     )],
   });
-  if (view.status === "running" && typeof view.stopToken === "string" && view.stopToken.trim()) {
-    bottom.push({
-      tag: "button", type: "danger", size: "small", text: plain("停止任务"),
-      hover_tips: plain("仅发起人可停止"),
-      behaviors: [{ type: "callback", value: { action: "stop_codex_turn", token: view.stopToken } }],
-    });
-  }
-  if (view.threadId) bottom.push(caption("Codex Session ID　" + view.threadId));
+  const details = [];
+  if (compact && !view.retired) details.push({
+    tag: "input", input_type: "text", placeholder: plain("输入回复，按回车发送"), width: "fill", max_length: 300,
+    behaviors: [{ type: "callback", value: { reply: id } }],
+  });
+  if (view.threadId) (compact ? details : bottom).push(caption("Codex Session ID　" + view.threadId));
+  const last = view.messages?.at(-1);
+  const preview = compact ? text(view.status === "completed" && last?.author === "Codex" && !last.senderId
+    ? last.text : view.progressNote || view.currentStep || view.activity, 120, true) || states[view.status]?.[0] || "Codex" : title;
 
   // Bound the UTF-8 JSON, including escaped text and multi-byte characters.
   for (const limit of [1200, 450, 120]) {
     const card = {
       schema: "2.0",
-      config: { width_mode: "fill", update_multi: true, enable_forward: false, summary: { content: title } },
+      config: { width_mode: "fill", update_multi: true, enable_forward: false, summary: { content: preview } },
       body: {
         direction: "vertical", vertical_spacing: "4px", padding: "8px 12px 8px 12px",
-        elements: [...top, ...discussion(view.messages, limit, view.status === "completed"), ...bottom],
+        elements: [...top, ...discussion(view.messages, limit, view.status === "completed", compact ? [...details] : null), ...bottom],
       },
     };
     if (Buffer.byteLength(JSON.stringify(card)) <= 30000) return card;
